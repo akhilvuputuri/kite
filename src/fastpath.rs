@@ -140,11 +140,7 @@ fn key_with(
     env: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 ) -> String {
     let platform = crate::platform::Platform::current();
-    // A rebuilt Kite of the same version may decide differently.
-    let exe = std::env::current_exe()
-        .and_then(fs::metadata)
-        .map(|m| format!("{} {}.{} {}", m.len(), m.mtime(), m.mtime_nsec(), m.ino()))
-        .unwrap_or_else(|_| "-".into());
+    let exe = exe_identity();
     // Kite's own knobs, present and future (KITE_TIMING only prints), and
     // NODE_ENV, which config already folds into `omit`.
     let mut env: Vec<String> = env
@@ -178,6 +174,15 @@ fn key_with(
         material.push('\n');
     }
     digest(material.as_bytes())
+}
+
+/// The running executable, by size, mtime and inode: a rebuilt Kite of the
+/// same version may decide differently.
+fn exe_identity() -> String {
+    std::env::current_exe()
+        .and_then(fs::metadata)
+        .map(|m| format!("{} {}.{} {}", m.len(), m.mtime(), m.mtime_nsec(), m.ino()))
+        .unwrap_or_else(|_| "-".into())
 }
 
 /// `node` as `Command::new("node")` finds it on PATH, identified by its
@@ -272,7 +277,8 @@ pub fn record(run: &Run, seen: Observed) {
     ok &= line(format!("installed {}", seen.installed));
     ok &= line(format!("node {node}"));
     for (file, d) in &reads.seen {
-        ok &= line(format!("R {d} {}", file.display()));
+        // A path that would not read back as itself cannot be checked.
+        ok &= file.to_str().is_some_and(|f| line(format!("R {d} {f}")));
     }
     for l in &seen.listed {
         ok &= line(format!("L {l}"));
@@ -485,6 +491,124 @@ fn node_unchanged(recorded: Option<&str>) -> bool {
         return true;
     }
     crate::resolve::node_version().map_or_else(|| "-".to_string(), |v| v.to_string()) == version
+}
+
+/// The cache of npm ci's validation: the dependency flags of the ideal tree
+/// built from package.json and the lockfile.
+///
+/// That build is a function of its inputs, each covered here:
+/// - The code: the Kite version and the executable's identity.
+/// - Its arguments: the project path, package.json and package-lock.json
+///   (by digest; the parsed forms come from those bytes).
+/// - The platform (os, cpu, libc), for checkEngineAndPlatform.
+/// - Files it reads (linked folders' package.json, at any depth): every
+///   path and digest is recorded and compared on lookup.
+/// - Registry metadata and the node version (engines): a build that asked
+///   for either is not cached.
+///
+/// Only a successful validation is cached; a failing one writes nothing.
+pub mod ci_flags {
+    use super::*;
+    use crate::resolve::NodeFlags;
+    use std::collections::HashMap;
+
+    const FORMAT: &str = "kite-ci-flags 1";
+
+    pub struct Key {
+        id: String,
+        pub(super) path: PathBuf,
+    }
+
+    /// None when the inputs cannot be pinned (an unknown executable or a
+    /// relative project path).
+    pub fn key(store: &Path, dir: &Path, package_json: &[u8], package_lock: &[u8]) -> Option<Key> {
+        let exe = exe_identity();
+        if exe == "-" || !dir.is_absolute() {
+            return None;
+        }
+        let platform = crate::platform::Platform::current();
+        let material = format!(
+            "{FORMAT}\nkite {}\nexe {exe}\nplatform {} {} {}\nproject {}\npackage.json {}\npackage-lock.json {}\n",
+            env!("CARGO_PKG_VERSION"),
+            platform.os,
+            platform.cpu,
+            platform.libc.as_deref().unwrap_or("-"),
+            dir.to_string_lossy().trim_end_matches('/'),
+            digest(package_json),
+            digest(package_lock),
+        );
+        let id = digest(material.as_bytes());
+        let path = store.join("ci-flags").join(&id[..32]);
+        Some(Key { id, path })
+    }
+
+    fn bits(f: &NodeFlags) -> u8 {
+        f.dev as u8 | (f.optional as u8) << 1 | (f.dev_optional as u8) << 2 | (f.peer as u8) << 3
+    }
+
+    /// The cached flags, if every file the build read is unchanged.
+    pub fn lookup(key: &Key) -> Option<HashMap<String, NodeFlags>> {
+        let text = fs::read_to_string(&key.path).ok()?;
+        let mut lines = text.lines();
+        if lines.next()? != FORMAT || lines.next()? != format!("key {}", key.id) {
+            return None;
+        }
+        let mut flags = HashMap::new();
+        for line in lines {
+            if line == "end" {
+                return Some(flags);
+            }
+            let (tag, rest) = line.split_once(' ')?;
+            let (a, b) = rest.split_once(' ')?;
+            match tag {
+                "R" if file_digest(Path::new(b)) == a => {}
+                "F" => {
+                    let n: u8 = a.parse().ok()?;
+                    let f = NodeFlags {
+                        dev: n & 1 != 0,
+                        optional: n & 2 != 0,
+                        dev_optional: n & 4 != 0,
+                        peer: n & 8 != 0,
+                    };
+                    flags.insert(b.to_string(), f);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Caches a build that read `reads` and asked neither the registry nor
+    /// for the node version.
+    pub fn record(key: &Key, flags: &HashMap<String, NodeFlags>, reads: Reads) {
+        let reads = reads.files.into_inner().unwrap();
+        if reads.conflict {
+            return;
+        }
+        let mut out = format!("{FORMAT}\nkey {}\n", key.id);
+        for (file, d) in &reads.seen {
+            // A path that would not read back as itself cannot be checked.
+            let Some(file) = file.to_str().filter(|f| !f.contains('\n')) else {
+                return;
+            };
+            out.push_str(&format!("R {d} {file}\n"));
+        }
+        let mut sorted: Vec<_> = flags.iter().collect();
+        sorted.sort_by(|a, b| a.0.cmp(b.0));
+        for (loc, f) in sorted {
+            if loc.contains('\n') {
+                return;
+            }
+            out.push_str(&format!("F {} {loc}\n", bits(f)));
+        }
+        out.push_str("end\n");
+        let Some(dir) = key.path.parent() else { return };
+        if fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        let _ = crate::json::write_atomic(&key.path, out.as_bytes());
+        prune(dir);
+    }
 }
 
 #[cfg(test)]
@@ -769,5 +893,74 @@ mod tests {
         assert!(!r.files.lock().unwrap().conflict);
         r.note(Path::new("/x"), None);
         assert!(r.files.lock().unwrap().conflict);
+    }
+
+    #[test]
+    fn ci_flags_are_reused_only_for_the_same_inputs() {
+        let p = Project::new("ci-flags");
+        let read = |rel: &str| fs::read(p.path(rel)).unwrap();
+        let parse = || {
+            let manifest = crate::install::Manifest::parse(
+                &p.path("package.json"),
+                &String::from_utf8(read("package.json")).unwrap(),
+            )
+            .unwrap();
+            let lock =
+                crate::lockfile::Lockfile::parse(&String::from_utf8(read("package-lock.json")).unwrap()).unwrap();
+            (manifest, lock)
+        };
+        let (manifest, lock) = parse();
+        let key = || ci_flags::key(&p.store, &p.dir, &read("package.json"), &read("package-lock.json")).unwrap();
+        assert!(ci_flags::lookup(&key()).is_none());
+        let (flags, reads, consulted) =
+            crate::resolve::ci_ideal_build(&p.dir, manifest.map.clone(), &lock, &p.store).unwrap();
+        assert!(!consulted);
+        // The linked folder's package.json is among the files the build read.
+        assert!(reads.files.lock().unwrap().seen.contains_key(&p.path("a/package.json")));
+        assert_eq!(flags.get("node_modules/@s/d").map(|f| f.dev), Some(true));
+        ci_flags::record(&key(), &flags, reads);
+        assert_eq!(ci_flags::lookup(&key()), Some(flags.clone()));
+
+        // A file the build read changes: a miss until it is back.
+        let a = read("a/package.json");
+        fs::write(p.path("a/package.json"), "{\"name\":\"a\",\"version\":\"1.0.1\"}\n").unwrap();
+        assert!(ci_flags::lookup(&key()).is_none());
+        fs::write(p.path("a/package.json"), &a).unwrap();
+        assert_eq!(ci_flags::lookup(&key()), Some(flags.clone()));
+
+        // package.json, the lockfile and the project path are in the key.
+        let pkg = read("package.json");
+        fs::write(p.path("package.json"), [&pkg[..], b" "].concat()).unwrap();
+        assert!(ci_flags::lookup(&key()).is_none());
+        fs::write(p.path("package.json"), &pkg).unwrap();
+        let lock_bytes = read("package-lock.json");
+        fs::write(p.path("package-lock.json"), [&lock_bytes[..], b" "].concat()).unwrap();
+        assert!(ci_flags::lookup(&key()).is_none());
+        fs::write(p.path("package-lock.json"), &lock_bytes).unwrap();
+        let elsewhere = ci_flags::key(&p.store, &p.path("a"), &pkg, &lock_bytes).unwrap();
+        assert!(ci_flags::lookup(&elsewhere).is_none());
+        assert!(ci_flags::key(&p.store, Path::new("project"), &pkg, &lock_bytes).is_none());
+
+        // A cut-short cache file is no cache.
+        let k = key();
+        let text = fs::read_to_string(&k.path).unwrap();
+        fs::write(&k.path, text.replace("end\n", "")).unwrap();
+        assert!(ci_flags::lookup(&k).is_none());
+
+        // A run that saw a file change while it read is not recorded.
+        fs::remove_file(&k.path).unwrap();
+        let reads = Reads::default();
+        reads.note(&p.path("a/package.json"), Some(b"1"));
+        reads.note(&p.path("a/package.json"), Some(b"2"));
+        ci_flags::record(&k, &flags, reads);
+        assert!(ci_flags::lookup(&k).is_none());
+
+        // Through the cached entry point the answer is the same either way.
+        let (manifest, lock) = parse();
+        let cached = |s: &Path| {
+            crate::resolve::ci_ideal_flags_cached(&p.dir, &manifest.map, &pkg, &lock, &lock_bytes, s).unwrap()
+        };
+        assert_eq!(cached(&p.store), flags);
+        assert_eq!(cached(&p.store), flags);
     }
 }

@@ -408,7 +408,7 @@ pub fn ci_ideal_flags(
     lock: &Lockfile,
     store: &std::path::Path,
 ) -> Result<std::collections::HashMap<String, NodeFlags>, String> {
-    ci_ideal_flags_for(dir, manifest.clone(), lock, store)
+    ci_ideal_build(dir, manifest.clone(), lock, store).map(|(flags, _, _)| flags)
 }
 
 /// `ci_ideal_flags` with the root manifest given: `kite fetch` passes the
@@ -420,13 +420,62 @@ pub fn ci_ideal_flags_for(
     lock: &Lockfile,
     store: &std::path::Path,
 ) -> Result<std::collections::HashMap<String, NodeFlags>, String> {
+    ci_ideal_build(dir, raw, lock, store).map(|(flags, _, _)| flags)
+}
+
+/// `ci_ideal_flags`, with the result cached in the store (see
+/// `fastpath::ci_flags` for why the cache key is complete). `package_json`
+/// and `package_lock` are the bytes `manifest` and `lock` were parsed from.
+pub fn ci_ideal_flags_cached(
+    dir: &std::path::Path,
+    manifest: &serde_json::Map<String, Value>,
+    package_json: &[u8],
+    lock: &Lockfile,
+    package_lock: &[u8],
+    store: &std::path::Path,
+) -> Result<std::collections::HashMap<String, NodeFlags>, String> {
+    use crate::fastpath::ci_flags;
+    let key = ci_flags::key(store, dir, package_json, package_lock);
+    if let Some(flags) = key.as_ref().and_then(ci_flags::lookup) {
+        return Ok(flags);
+    }
+    // The node version is asked once per process: if it was asked before,
+    // whether this build depends on it cannot be told.
+    let node_asked_before = node_version_asked();
+    let (flags, reads, consulted) = ci_ideal_build(dir, manifest.clone(), lock, store)?;
+    if let Some(key) = key
+        && !consulted
+        && !node_asked_before
+        && !node_version_asked()
+    {
+        ci_flags::record(&key, &flags, reads);
+    }
+    Ok(flags)
+}
+
+/// The flags, the files the build read and whether it asked the registry.
+pub(crate) fn ci_ideal_build(
+    dir: &std::path::Path,
+    raw: serde_json::Map<String, Value>,
+    lock: &Lockfile,
+    store: &std::path::Path,
+) -> Result<
+    (
+        std::collections::HashMap<String, NodeFlags>,
+        crate::fastpath::Reads,
+        bool,
+    ),
+    String,
+> {
     let project = dir.to_string_lossy().trim_end_matches('/').to_string();
     let reg = Registry::new(store.join("packuments"), None);
     let mut b = Builder::new(&project, normalize_root_package(raw), Some(lock), &reg, false)?;
     b.apply_requests(&Requests::default())?;
     b.build_deps()?;
     b.finish()?;
-    ideal_flags_of(&b, lock)
+    let flags = ideal_flags_of(&b, lock)?;
+    let reads = std::mem::take(&mut b.reads);
+    Ok((flags, reads, reg.consulted()))
 }
 
 /// validate-lockfile.js against a built ideal tree, and the dependency

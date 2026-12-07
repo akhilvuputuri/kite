@@ -112,10 +112,24 @@ pub struct Input {
 impl Input {
     /// npm ci's validation, with package.json and package-lock.json read once.
     pub fn validate(dir: &Path, store: &Path) -> Result<Input, String> {
-        let manifest = Manifest::read(dir)?;
-        let lock = Lockfile::read(&dir.join("package-lock.json"))?;
+        let read = |name: &str| -> Result<(PathBuf, String), String> {
+            let path = dir.join(name);
+            let text = fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            Ok((path, text))
+        };
+        let (manifest_path, manifest_text) = read("package.json")?;
+        let manifest = Manifest::parse(&manifest_path, &manifest_text)?;
+        let (lock_path, lock_text) = read("package-lock.json")?;
+        let lock = Lockfile::parse(&lock_text).map_err(|e| format!("{}: {e}", lock_path.display()))?;
         lock.root().ok_or("lockfile has no root entry (\"\")")?;
-        let ideal = crate::resolve::ci_ideal_flags(dir, &manifest.map, &lock, store)?;
+        let ideal = crate::resolve::ci_ideal_flags_cached(
+            dir,
+            &manifest.map,
+            manifest_text.as_bytes(),
+            &lock,
+            lock_text.as_bytes(),
+            store,
+        )?;
         Ok(Input { manifest, lock, ideal })
     }
 }
