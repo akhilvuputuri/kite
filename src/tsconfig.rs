@@ -9,16 +9,34 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::{Map, Value};
 
 use crate::transpile::{Options, SourceMaps};
+use crate::tsversion::{self, TypeScript};
+
+/// Where outDir is laid out from when the config sets no `rootDir`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootDefault {
+    /// The folder the compiled sources share (TypeScript 5).
+    CommonDir,
+    /// The config's folder (TypeScript 6 and 7).
+    ConfigDir,
+    /// No TypeScript is installed: the two are the same, or the build is refused.
+    Undecided,
+}
 
 /// A project ready to compile.
 #[derive(Debug)]
 pub struct Project {
-    /// `rootDir`, when the config sets it. Otherwise tsc uses the folder the sources share.
+    /// `rootDir`, when the config sets it (or `composite` implies it). Otherwise see
+    /// `root_default`.
     pub root_dir: Option<PathBuf>,
+    pub root_default: RootDefault,
+    pub config_dir: PathBuf,
     pub out_dir: PathBuf,
     pub options: Options,
     /// `module` is a Node mode, where a file's package decides whether it is an ES module.
     pub node_modules_format: bool,
+    /// The extension a `.tsx` file is written with, when `jsx` keeps JSX as written:
+    /// `jsx` for `preserve`, `js` for `react-native`. `None` refuses `.tsx` files.
+    pub jsx_extension: Option<&'static str>,
     /// `moduleDetection` is `auto`, under which an `.mts` file is a module by its name.
     pub auto_detection: bool,
     /// `baseUrl`, which bare module names may be relative to.
@@ -444,11 +462,49 @@ pub fn load_project(config: &Path, skip_declarations: bool) -> Result<Project, S
     if text("newLine").is_some_and(|v| v != "lf") {
         return Err(refuse("only newLine \"lf\" is supported"));
     }
-    let target = text("target").unwrap_or_else(|| "es5".to_string());
-    if !["es2022", "es2023", "es2024", "esnext"].contains(&target.as_str()) {
-        return Err(refuse(
-            "kite build lowers no syntax, so compilerOptions.target must be ES2022, ES2023, ES2024 or ESNext",
-        ));
+    // The defaults of the installed TypeScript; with none, those every version agrees on.
+    let installed = tsversion::installed(&config_dir)?;
+    let versions: Vec<TypeScript> = installed.map_or_else(|| tsversion::ALL.to_vec(), |version| vec![version]);
+    let undecided = |what: &str, settle: &str| {
+        format!(
+            "{shown}: {what}. No typescript is installed for this project, so kite build cannot tell \
+             which version's rules apply; {settle}, or install typescript in the project"
+        )
+    };
+    let target = match text("target") {
+        Some(target) => target,
+        None => tsversion::agreed(&versions, TypeScript::default_target)
+            .ok_or_else(|| {
+                undecided(
+                    "compilerOptions.target is not set, and TypeScript 5 defaults it to ES5 but 6 and 7 to ES2025 or later",
+                    "set target",
+                )
+            })?
+            .to_string(),
+    };
+    match tsversion::agreed(&versions, |version| version.plain_targets().contains(&target.as_str())) {
+        Some(true) => {}
+        Some(false) => {
+            let known: Vec<String> = versions[0]
+                .plain_targets()
+                .iter()
+                .map(|t| t.to_ascii_uppercase())
+                .collect();
+            return Err(refuse(&format!(
+                "kite build lowers no syntax, so compilerOptions.target must be one of {} (it is {})",
+                known.join(", "),
+                target.to_ascii_uppercase()
+            )));
+        }
+        None => {
+            return Err(undecided(
+                &format!(
+                    "target {} is known to some TypeScript versions only",
+                    target.to_ascii_uppercase()
+                ),
+                "set target to ES2022, ES2023, ES2024 or ESNext",
+            ));
+        }
     }
     let module = text("module").unwrap_or_else(|| "es2015".to_string());
     let node_modules_format = ["node16", "node18", "node20", "nodenext"].contains(&module.as_str());
@@ -467,18 +523,36 @@ pub fn load_project(config: &Path, skip_declarations: bool) -> Result<Project, S
             "kite build compiles each file on its own, so isolatedModules or verbatimModuleSyntax must be on",
         ));
     }
+    // `preserve` and `react-native` keep JSX as written; the other modes rewrite it, and a
+    // .tsx file is refused under them.
+    let jsx_extension = match text("jsx").as_deref() {
+        Some("preserve") => Some("jsx"),
+        Some("react-native") => Some("js"),
+        _ => None,
+    };
+    if jsx_extension.is_some() && !verbatim {
+        // These name the factory whose root JSX counts as a use of, which decides the imports
+        // tsc keeps; kite build only reproduces the default, `React`.
+        for key in ["jsxFactory", "jsxFragmentFactory", "reactNamespace", "jsxImportSource"] {
+            if raw.options.contains_key(key) {
+                return Err(refuse(&format!("{key} is not supported without verbatimModuleSyntax")));
+            }
+        }
+    }
     let source_maps = match (flag("inlineSourceMap"), flag("sourceMap")) {
         (true, _) => SourceMaps::Inline,
         (false, true) => SourceMaps::File,
         (false, false) => SourceMaps::None,
     };
 
-    // `strict` turns alwaysStrict on unless it is set itself.
-    let always_strict = raw
-        .options
-        .get("alwaysStrict")
-        .and_then(Value::as_bool)
-        .unwrap_or_else(|| flag("strict"));
+    // Unknown when the versions disagree: only a script needs the answer, and it is refused.
+    let (set_always_strict, set_strict) = (
+        raw.options.get("alwaysStrict").and_then(Value::as_bool),
+        raw.options.get("strict").and_then(Value::as_bool),
+    );
+    let always_strict = tsversion::agreed(&versions, |version| {
+        version.always_strict(set_always_strict, set_strict)
+    });
     let detection = text("moduleDetection").unwrap_or_else(|| "auto".to_string());
     if !["auto", "legacy", "force"].contains(&detection.as_str()) {
         return Err(format!("{shown}: unknown moduleDetection {detection:?}"));
@@ -489,7 +563,19 @@ pub fn load_project(config: &Path, skip_declarations: bool) -> Result<Project, S
 
     let out_dir =
         dir_of("outDir").ok_or_else(|| format!("{shown}: compilerOptions.outDir must be set for kite build"))?;
-    let base_url = dir_of("baseUrl");
+    let base_url = match (
+        dir_of("baseUrl"),
+        tsversion::agreed(&versions, TypeScript::follows_base_url),
+    ) {
+        (Some(url), Some(true)) => Some(url),
+        (Some(_), Some(false)) | (None, _) => None,
+        (Some(_), None) => {
+            return Err(undecided(
+                "baseUrl is set, which TypeScript 5 and 6 resolve bare names through but 7 ignores",
+                "replace it with paths (such as \"*\": [\"./*\"])",
+            ));
+        }
+    };
     let mut paths = Vec::new();
     if let Some(Value::Object(map)) = raw.options.get("paths") {
         let base = base_url.clone().unwrap_or_else(|| defined_in("paths"));
@@ -517,8 +603,15 @@ pub fn load_project(config: &Path, skip_declarations: bool) -> Result<Project, S
     }
     // A composite project's sources are laid out from the config's folder unless it says otherwise.
     let root_dir = dir_of("rootDir").or_else(|| flag("composite").then(|| config_dir.clone()));
+    let root_default = match tsversion::agreed(&versions, TypeScript::roots_at_config) {
+        Some(false) => RootDefault::CommonDir,
+        Some(true) => RootDefault::ConfigDir,
+        None => RootDefault::Undecided,
+    };
     Ok(Project {
         root_dir,
+        root_default,
+        config_dir,
         out_dir,
         options: Options {
             verbatim_module_syntax: verbatim,
@@ -528,8 +621,12 @@ pub fn load_project(config: &Path, skip_declarations: bool) -> Result<Project, S
             remove_comments: flag("removeComments"),
             source_maps,
             inline_sources: flag("inlineSources"),
+            // tsc reads the option as written here, not the module kind it defaults to.
+            es2015_modules: ["es2015", "es6"].contains(&module.as_str()),
+            keep_jsx: jsx_extension.is_some(),
         },
         node_modules_format,
+        jsx_extension,
         auto_detection: detection == "auto",
         base_url,
         paths,
@@ -690,21 +787,26 @@ mod tests {
     fn strictness_module_detection_and_config_dir_are_read_as_tsc_reads_them() {
         let t = Temp::new("modes");
         t.write("src/a.ts", "export {};\n");
+        t.write("node_modules/typescript/package.json", "{ \"version\": \"5.9.3\" }");
         let load = |options: &str| {
             t.write("tsconfig.json", &format!("{{ \"compilerOptions\": {{ \"target\": \"es2022\", \"isolatedModules\": true, \"outDir\": \"dist\"{options} }} }}"));
             load_project(&t.0.join("tsconfig.json"), false).unwrap()
         };
-        // Defaults: not strict, and under module ES2015 a file is a module only by its contents.
+        // TypeScript 5's defaults: not strict, and under module ES2015 a file is a module
+        // only by its contents.
         let plain = load("");
-        assert!(!plain.options.always_strict && !plain.options.force_module);
+        assert_eq!(plain.options.always_strict, Some(false));
+        assert!(!plain.options.force_module);
         assert_eq!(plain.root_dir, None);
-        assert!(load(", \"strict\": true").options.always_strict);
-        assert!(
-            !load(", \"strict\": true, \"alwaysStrict\": false")
+        assert_eq!(plain.root_default, RootDefault::CommonDir);
+        assert_eq!(load(", \"strict\": true").options.always_strict, Some(true));
+        assert_eq!(
+            load(", \"strict\": true, \"alwaysStrict\": false")
                 .options
-                .always_strict
+                .always_strict,
+            Some(false)
         );
-        assert!(load(", \"alwaysStrict\": true").options.always_strict);
+        assert_eq!(load(", \"alwaysStrict\": true").options.always_strict, Some(true));
         assert!(load(", \"moduleDetection\": \"force\"").options.force_module);
         assert!(load(", \"module\": \"NodeNext\"").options.force_module);
         assert!(
@@ -725,6 +827,94 @@ mod tests {
     }
 
     #[test]
+    fn unset_options_mean_what_the_installed_typescript_says() {
+        let t = Temp::new("versions");
+        t.write("src/a.ts", "export {};\n");
+        let load = |version: &str, options: &str| {
+            t.write(
+                "node_modules/typescript/package.json",
+                &format!("{{ \"version\": \"{version}\" }}"),
+            );
+            t.write(
+                "tsconfig.json",
+                &format!("{{ \"compilerOptions\": {{ \"isolatedModules\": true, \"outDir\": \"dist\"{options} }} }}"),
+            );
+            load_project(&t.0.join("tsconfig.json"), false)
+        };
+        // No target: ES5 in 5, which kite build refuses; ES2025 in 6 and 7.0, ES2026 in 7.1.
+        assert!(load("5.9.3", "").unwrap_err().contains("target must be one of"));
+        let six = load("6.0.3", "").unwrap();
+        assert_eq!(six.options.always_strict, Some(true));
+        assert_eq!(six.root_default, RootDefault::ConfigDir);
+        assert!(!six.options.esnext);
+        load("7.1.1-rc", "").unwrap();
+        // ES2025 and ES2026 only where that TypeScript knows them.
+        assert!(load("5.9.3", ", \"target\": \"es2025\"").is_err());
+        load("6.0.3", ", \"target\": \"ES2025\"").unwrap();
+        assert!(load("7.0.2", ", \"target\": \"es2026\"").is_err());
+        load("7.1.1-rc", ", \"target\": \"es2026\"").unwrap();
+        // alwaysStrict: false counts in 5 and 6; 7 removed it and starts scripts strict anyway.
+        let sloppy = ", \"target\": \"es2022\", \"strict\": true, \"alwaysStrict\": false";
+        assert_eq!(load("6.0.3", sloppy).unwrap().options.always_strict, Some(false));
+        assert_eq!(load("7.0.2", sloppy).unwrap().options.always_strict, Some(true));
+        // strict: false no longer turns alwaysStrict off in 6.
+        assert_eq!(
+            load("6.0.3", ", \"target\": \"es2022\", \"strict\": false")
+                .unwrap()
+                .options
+                .always_strict,
+            Some(true)
+        );
+        // baseUrl: followed by 5 and 6, ignored by 7; paths then hang off their own config.
+        let base_url = ", \"target\": \"es2022\", \"baseUrl\": \"src\", \"paths\": { \"@/*\": [\"./*\"] }";
+        let six = load("6.0.3", base_url).unwrap();
+        assert_eq!(six.base_url, Some(t.0.join("src")));
+        assert_eq!(six.paths, [("@/*".to_string(), vec![t.0.join("src/*")])]);
+        let seven = load("7.0.2", base_url).unwrap();
+        assert_eq!(seven.base_url, None);
+        assert_eq!(seven.paths, [("@/*".to_string(), vec![t.0.join("*")])]);
+        assert!(load("8.0.0", "").unwrap_err().contains("not 8.0.0"));
+    }
+
+    #[test]
+    fn without_typescript_only_what_every_version_agrees_on_is_built() {
+        let t = Temp::new("no-typescript");
+        t.write("src/a.ts", "export {};\n");
+        let load = |options: &str| {
+            t.write(
+                "tsconfig.json",
+                &format!("{{ \"compilerOptions\": {{ \"isolatedModules\": true, \"outDir\": \"dist\"{options} }} }}"),
+            );
+            load_project(&t.0.join("tsconfig.json"), false)
+        };
+        for (options, expected) in [
+            ("", "target is not set"),
+            (", \"target\": \"es2025\"", "known to some TypeScript versions only"),
+            (", \"target\": \"es2022\", \"baseUrl\": \".\"", "replace it with paths"),
+        ] {
+            let error = load(options).unwrap_err();
+            assert!(
+                error.contains(expected) && error.contains("install typescript"),
+                "{options}: {error}"
+            );
+        }
+        // Settled where it matters only to some files or layouts.
+        let open = load(", \"target\": \"es2022\"").unwrap();
+        assert_eq!(open.options.always_strict, None);
+        assert_eq!(open.root_default, RootDefault::Undecided);
+        let settled = load(", \"target\": \"es2022\", \"alwaysStrict\": true").unwrap();
+        assert_eq!(settled.options.always_strict, Some(true));
+        // 5 and 6 honour alwaysStrict: false, but 7 does not.
+        assert_eq!(
+            load(", \"target\": \"es2022\", \"alwaysStrict\": false")
+                .unwrap()
+                .options
+                .always_strict,
+            None
+        );
+    }
+
+    #[test]
     fn what_cannot_be_reproduced_is_refused() {
         let t = Temp::new("refuse");
         t.write("src/a.ts", "export {};\n");
@@ -739,7 +929,7 @@ mod tests {
         for (options, expected) in [
             (
                 "\"module\": \"esnext\", \"isolatedModules\": true, \"rootDir\": \"src\", \"outDir\": \"dist\"",
-                "target must be",
+                "target is not set",
             ),
             (&ok.replace("es2022", "es2020"), "target must be"),
             (&ok.replace("esnext", "commonjs"), "ES modules only"),
@@ -768,10 +958,37 @@ mod tests {
                 &format!("{ok}, \"rewriteRelativeImportExtensions\": true"),
                 "rewriteRelativeImportExtensions",
             ),
+            (
+                &format!("{ok}, \"jsx\": \"preserve\", \"jsxFactory\": \"h\""),
+                "jsxFactory is not supported without verbatimModuleSyntax",
+            ),
+            (
+                &format!("{ok}, \"jsx\": \"react-native\", \"jsxImportSource\": \"preact\""),
+                "jsxImportSource",
+            ),
         ] {
             let error = refusal(options);
             assert!(error.contains(expected), "{options}: {error}");
         }
+
+        // JSX kept as written: preserve writes .jsx, react-native .js, the rest refuse .tsx.
+        let jsx = |options: &str| {
+            t.write(
+                "tsconfig.json",
+                &format!("{{ \"compilerOptions\": {{ {ok}{options} }} }}"),
+            );
+            load_project(&t.0.join("tsconfig.json"), false).unwrap()
+        };
+        let preserve = jsx(", \"jsx\": \"preserve\"");
+        assert_eq!(preserve.jsx_extension, Some("jsx"));
+        assert!(preserve.options.keep_jsx);
+        assert_eq!(jsx(", \"jsx\": \"React-Native\"").jsx_extension, Some("js"));
+        assert_eq!(jsx(", \"jsx\": \"react-jsx\"").jsx_extension, None);
+        assert_eq!(jsx("").jsx_extension, None);
+        assert_eq!(
+            jsx(", \"jsx\": \"preserve\", \"verbatimModuleSyntax\": true, \"jsxFactory\": \"h\"").jsx_extension,
+            Some("jsx")
+        );
 
         t.write(
             "tsconfig.json",

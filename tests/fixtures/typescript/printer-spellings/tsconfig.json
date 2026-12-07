@@ -1,0 +1,5 @@
+{
+  // Spellings oxc's printer normalises and tsc keeps: regex flag order, `</script` in templates.
+  "compilerOptions": { "target": "ES2022", "module": "ESNext", "isolatedModules": true, "strict": true, "rootDir": "src", "outDir": "dist" },
+  "include": ["src"]
+}

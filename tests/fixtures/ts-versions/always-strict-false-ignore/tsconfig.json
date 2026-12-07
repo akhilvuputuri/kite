@@ -1,0 +1,1 @@
+{ "compilerOptions": { "target": "es2022", "module": "esnext", "isolatedModules": true, "strict": true, "alwaysStrict": false, "ignoreDeprecations": "6.0", "rootDir": "src", "outDir": "dist" }, "include": ["src"] }

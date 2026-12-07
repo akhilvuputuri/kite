@@ -84,16 +84,23 @@ jobs:
         run: head -200 "${{ runner.temp }}/parity/${{ matrix.fixture }}.diff" || true
 
   typescript:
-    name: tsc build parity (${{ matrix.os }})
+    name: tsc ${{ matrix.typescript }} build parity (${{ matrix.os }})
     needs: build
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        typescript: ["5.9.3"]
+        # The defaults that differ between majors are platform-independent, so one
+        # platform is enough for the newer ones.
+        include:
+          - { os: ubuntu-24.04, typescript: "6.0.3" }
+          - { os: ubuntu-24.04, typescript: "7.0.2" }
     env:
       NPM_CONFIG_CACHE: ${{ github.workspace }}/../npm-cache
       PARITY_WORK: ${{ github.workspace }}/../build-parity
+      TYPESCRIPT_VERSION: ${{ matrix.typescript }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4

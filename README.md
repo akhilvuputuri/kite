@@ -130,29 +130,47 @@ kite build --project lib --skip-declarations
 ```
 
 On one 232-file, 124,000-line project it takes 27 ms against 1.7 s for
-`tsc --noCheck` (Apple M4, medians of 11 and 5 runs). An unchanged build rewrites no
-files, and a build that is refused writes nothing.
+`tsc --noCheck` 5.9 (Apple M4, medians of 11 and 5 runs). TypeScript 7's native compiler
+narrows the gap: on the 902 files of Effect's sources it is 151 ms against 1.5 s for
+`tsc --noCheck` 7.0.2 and 9.0 s for 5.9.3 (4-core Linux, medians of 11 interleaved runs).
+An unchanged build rewrites no files, and a build that is refused writes nothing.
 
 - **What "the same" means.** Layout and comments differ; the code does not. CI compiles
-  fixture projects with `tsc` 5.9.3 and with `kite build` and compares each pair of files
-  as syntax trees (`harness/build-parity.sh`). Three spellings count as equal:
-  `import {} from "x"` and `import "x"`, `{ a: a }` and `{ a }`, and a single statement
-  with or without braces around it.
+  fixture projects with `tsc` 5.9.3, 6.0.3 and 7.0.2 and with `kite build` and compares
+  each pair of files as syntax trees (`harness/build-parity.sh`), then does the same for
+  every `module` and `target` pair (`harness/build-matrix.mjs`). Three spellings count as
+  equal: `import {} from "x"` and `import "x"`, `{ a: a }` and `{ a }`, and a single
+  statement with or without braces around it. Regular expressions and `</script` inside
+  strings are printed as written, as `tsc` does.
+- **Which TypeScript's rules.** TypeScript 6 changed the defaults of `target`,
+  `alwaysStrict` and `rootDir`, and 7 dropped `baseUrl` and `alwaysStrict: false`.
+  `kite build` applies the defaults of the TypeScript installed for the project (the
+  nearest `node_modules/typescript`: 5, 6 or 7). With none installed it builds what every
+  version agrees on, and refuses the rest with the setting that settles it: an unset
+  `target`, a script with `alwaysStrict` unset, `baseUrl`, or an unset `rootDir` when the
+  sources do not share the config's folder.
 - **What it compiles.** Syntax that erases to the JavaScript underneath, plus
   constructor parameter properties, for `target` ES2022 or later and ES module output
   (`module` ES2015 to ESNext, or a Node setting). Like `tsc`, it also compiles the
   project files that the selected files import, drops imports only used as types unless
   `verbatimModuleSyntax` is on, ends a module that has nothing left to import or export
-  with `export {}`, and opens a script with `"use strict"` under `strict`.
+  with `export {}`, opens a script with `"use strict"` where the project's TypeScript
+  does, erases namespaces that hold only types, and rewrites `export * as ns from "x"`
+  into an import and an export when `module` is ES2015 or unset. `.tsx` files compile
+  under `jsx` `"preserve"` (to `.jsx`) and `"react-native"` (to `.js`), with the JSX
+  left as written.
 - **What it reads.** `extends` (paths, packages and lists), `files`, `include`, `exclude`,
-  `${configDir}`, `rootDir` (worked out from the sources when unset), `outDir`, `target`,
-  `module`, `moduleDetection`, `strict`, `alwaysStrict`, `verbatimModuleSyntax`,
-  `isolatedModules`, `removeComments`, `baseUrl`, `paths`, `sourceMap`, `inlineSourceMap`
-  and `inlineSources`.
+  `${configDir}`, `rootDir`, `outDir`, `target`, `module`, `moduleDetection`, `strict`,
+  `alwaysStrict`, `verbatimModuleSyntax`, `isolatedModules`, `removeComments`, `baseUrl`,
+  `paths`, `jsx`, `sourceMap`, `inlineSourceMap` and `inlineSources`.
 - **What it refuses.** Anything `tsc` would turn into different JavaScript, with the
-  file and line: enums, namespaces, decorators, JSX, `import =` and `export =`, JSON
-  imports, exports of `declare`d names, CommonJS output, `module` Preserve, and `using`
-  or `accessor` below `target` ESNext. A project must set `outDir`, and
+  file and line: enums, namespaces that hold values, decorators, JSX under any other
+  `jsx` setting (and `jsxFactory`, `jsxFragmentFactory`, `reactNamespace` or
+  `jsxImportSource` with it, or a `@jsx` pragma, unless `verbatimModuleSyntax` is on),
+  regular expressions and `</script` it cannot print as written, `import =` and
+  `export =`, `import source`, JSON imports, exports of `declare`d names, CommonJS
+  output, `module` Preserve, `using` or `accessor` below `target` ESNext, and a TypeScript
+  major other than 5, 6 or 7. A project must set `outDir`, and
   `isolatedModules` or `verbatimModuleSyntax`, so that every file compiles on its own.
   Declaration files need `tsc`; `--skip-declarations` says the JavaScript alone is
   wanted.

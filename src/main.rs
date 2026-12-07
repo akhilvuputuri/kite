@@ -24,6 +24,7 @@ mod store;
 mod tls;
 mod transpile;
 mod tsconfig;
+mod tsversion;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

@@ -9,19 +9,22 @@
 use std::path::Path;
 
 use base64::Engine as _;
-use oxc::allocator::Allocator;
+use oxc::allocator::{Allocator, TakeIn, Vec as ArenaVec};
 use oxc::ast::ast::{
-    AccessorProperty, Decorator, ExportAllDeclaration, ExportDefaultDeclarationKind, ExportFromDeclaration, Expression,
-    ImportDeclaration, ImportExpression, ImportMeta, ModuleExportName, Program, Statement, TSEnumDeclaration,
-    TSExportAssignment, TSExternalModuleDeclaration, TSGlobalDeclaration, TSImportEqualsDeclaration, TSImportType,
-    TSNamespaceDeclaration, VariableDeclaration, VariableDeclarationKind,
+    AccessorProperty, BindingIdentifier, Declaration, Decorator, ExportAllDeclaration, ExportDefaultDeclarationKind,
+    ExportFromDeclaration, ExportSpecifier, Expression, IdentifierReference, ImportDeclaration,
+    ImportDeclarationSpecifier, ImportExpression, ImportMeta, ImportOrExportKind, ImportPhase, JSXElement, JSXFragment,
+    ModuleExportName, Program, RegExpLiteral, Statement, TSEnumDeclaration, TSExportAssignment,
+    TSExternalModuleDeclaration, TSGlobalDeclaration, TSImportEqualsDeclaration, TSImportType, TSNamespaceDeclaration,
+    TSNamespaceDeclarationBody, VariableDeclaration, VariableDeclarationKind,
 };
+use oxc::ast::builder::AstBuilder;
 use oxc::ast_visit::{Visit, walk};
 use oxc::codegen::{Codegen, CodegenOptions, CommentOptions, IndentChar};
 use oxc::parser::Parser;
 use oxc::semantic::{Scoping, SemanticBuilder, SymbolFlags};
 use oxc::span::{GetSpan, SourceType, Span};
-use oxc::transformer::{TransformOptions, Transformer};
+use oxc::transformer::{JsxOptions, TransformOptions, Transformer};
 use serde_json::{Map, Value};
 
 /// Where a file's source map goes.
@@ -43,9 +46,10 @@ pub struct Options {
     pub verbatim_module_syntax: bool,
     /// `target` is `ESNext`, so `tsc` leaves `using` and `accessor` as they are.
     pub esnext: bool,
-    /// `alwaysStrict`, which `strict` turns on: a file that is not a module starts with
-    /// `"use strict"`.
-    pub always_strict: bool,
+    /// `alwaysStrict` as the project's TypeScript reads it: whether a file that is not a
+    /// module starts with `"use strict"`. `None` when no TypeScript is installed and the
+    /// versions disagree, which refuses such a file.
+    pub always_strict: Option<bool>,
     /// Every file is a module whatever it contains: `moduleDetection` is `force`, or it
     /// is `auto` and the file is an ES module by its package and extension.
     pub force_module: bool,
@@ -54,6 +58,11 @@ pub struct Options {
     pub source_maps: SourceMaps,
     /// `inlineSources`: the map carries the TypeScript source.
     pub inline_sources: bool,
+    /// `jsx` is `preserve` or `react-native`: JSX in a `.tsx` file is written as it is.
+    pub keep_jsx: bool,
+    /// `module` is unset, `es2015` or `es6` as written in the config. tsc then rewrites
+    /// `export * as ns from "x"`, which ES2015 lacks, into an import and an export.
+    pub es2015_modules: bool,
 }
 
 /// One compiled file, before it knows where it will be written.
@@ -123,6 +132,8 @@ struct Scan {
     refused: Option<(Span, &'static str)>,
     specifiers: Vec<String>,
     import_meta: bool,
+    /// The file holds a JSX element or fragment.
+    jsx: bool,
 }
 
 impl Scan {
@@ -150,10 +161,11 @@ impl<'a> Visit<'a> for Scan {
     }
 
     fn visit_ts_namespace_declaration(&mut self, it: &TSNamespaceDeclaration<'a>) {
-        if !it.declare && self.ambient == 0 {
-            self.refuse(it.span, "a namespace");
+        if !it.declare && self.ambient == 0 && !only_types(it) {
+            self.refuse(it.span, "a namespace that holds values");
             return;
         }
+        // Declared, or erased by tsc: either way nothing in it is emitted.
         self.ambient += 1;
         walk::walk_ts_namespace_declaration(self, it);
         self.ambient -= 1;
@@ -207,6 +219,10 @@ impl<'a> Visit<'a> for Scan {
     }
 
     fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
+        if it.phase == Some(ImportPhase::Source) {
+            // tsc 5.9, 6.0 and 7.0 cannot parse it (TS1005) and write something else.
+            self.refuse(it.span, "an `import source` declaration");
+        }
         self.names(it.span, it.source.value.as_str(), !it.import_kind.is_type());
         walk::walk_import_declaration(self, it);
     }
@@ -234,9 +250,43 @@ impl<'a> Visit<'a> for Scan {
         walk::walk_import_expression(self, it);
     }
 
+    fn visit_jsx_element(&mut self, it: &JSXElement<'a>) {
+        self.jsx = true;
+        walk::walk_jsx_element(self, it);
+    }
+
+    fn visit_jsx_fragment(&mut self, it: &JSXFragment<'a>) {
+        self.jsx = true;
+        walk::walk_jsx_fragment(self, it);
+    }
+
     fn visit_ts_import_type(&mut self, it: &TSImportType<'a>) {
         self.names(it.span, it.source.value.as_str(), false);
         walk::walk_ts_import_type(self, it);
+    }
+}
+
+/// What tsc calls a non-instantiated namespace (`getModuleInstanceState`), which it
+/// erases: one holding only interfaces, type aliases and namespaces like itself. Anything
+/// else makes tsc emit the namespace object, which kite build does not: a `const enum`
+/// (kept under `isolatedModules`), a `declare`d value, an `export { x }`, even a lone `;`.
+fn only_types(namespace: &TSNamespaceDeclaration) -> bool {
+    let declaration = |declaration: &Declaration| match declaration {
+        Declaration::TSInterfaceDeclaration(_) | Declaration::TSTypeAliasDeclaration(_) => true,
+        Declaration::TSNamespaceDeclaration(inner) => only_types(inner),
+        _ => false,
+    };
+    match &namespace.body {
+        TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => only_types(inner),
+        TSNamespaceDeclarationBody::TSModuleBlock(block) => {
+            block.directives.is_empty()
+                && block.body.iter().all(|statement| match statement {
+                    Statement::TSInterfaceDeclaration(_) | Statement::TSTypeAliasDeclaration(_) => true,
+                    Statement::TSNamespaceDeclaration(inner) => only_types(inner),
+                    Statement::ExportDeclaration(export) => declaration(&export.declaration),
+                    _ => false,
+                })
+        }
     }
 }
 
@@ -324,6 +374,185 @@ fn exported_declared_value(program: &Program, scoping: &Scoping) -> Option<Span>
     None
 }
 
+/// Each regular expression literal left in the program: how oxc prints it, with its
+/// flags in canonical order, and how the source writes it, which is what tsc prints.
+struct RegExps<'s> {
+    source: &'s str,
+    found: Vec<(String, &'s str)>,
+}
+
+impl<'a> Visit<'a> for RegExps<'_> {
+    fn visit_reg_exp_literal(&mut self, it: &RegExpLiteral<'a>) {
+        let pattern = it.regex.pattern.text.as_str();
+        let printed = format!("/{pattern}/{}", it.regex.flags.to_inline_string().as_str());
+        let written = self
+            .source
+            .get(it.span.start as usize..it.span.end as usize)
+            .unwrap_or_default();
+        self.found.push((printed, written));
+    }
+}
+
+/// Whether `text` holds `<` + `between` + `script`, in any case.
+fn has_script_close(text: &str, between: &str) -> bool {
+    let bytes = text.as_bytes();
+    let length = 1 + between.len() + 6;
+    bytes.windows(length).any(|window| {
+        window[0] == b'<'
+            && window[1..=between.len()] == *between.as_bytes()
+            && window[1 + between.len()..].eq_ignore_ascii_case(b"script")
+    })
+}
+
+/// Puts back two spellings oxc's printer normalises and tsc keeps as written, or says
+/// why it cannot be sure which text is which:
+/// - regular expression flags, which oxc sorts (`/a/mg` is printed `/a/gm`);
+/// - `</script` in strings, templates and comments, which oxc prints as `<\/script`.
+///
+/// Both are put back by text, so each is done only where the text says unambiguously
+/// which occurrences oxc produced. Removing a backslash moves later source map columns
+/// on that line by one; maps are not held to tsc's.
+fn restore_spellings(program: &Program, source: &str, mut code: String) -> Result<String, String> {
+    let mut regexps = RegExps {
+        source,
+        found: Vec::new(),
+    };
+    regexps.visit_program(program);
+    let mut done: Vec<&str> = Vec::new();
+    for (printed, written) in &regexps.found {
+        if printed == written || done.contains(&printed.as_str()) {
+            continue;
+        }
+        // Every literal that prints this way must be written the same way, and must be the
+        // only place this text occurs in the output.
+        let same: Vec<&str> = regexps
+            .found
+            .iter()
+            .filter(|(p, _)| p == printed)
+            .map(|(_, w)| *w)
+            .collect();
+        if same.iter().any(|w| w != written) || code.matches(printed.as_str()).count() != same.len() {
+            return Err(format!("the regular expression {written} (oxc reorders its flags)"));
+        }
+        // Same length: the flags are the same letters in another order.
+        code = code.replace(printed.as_str(), written);
+        done.push(printed);
+    }
+    if has_script_close(source, "/") {
+        if has_script_close(source, "\\/") {
+            return Err("`</script` and `<\\/script` both appear in the file (oxc prints them alike)".to_string());
+        }
+        let mut out = String::with_capacity(code.len());
+        let mut rest = code.as_str();
+        while let Some(at) = rest.find("<\\/") {
+            let after = &rest[at + 3..];
+            let script = after.get(..6).is_some_and(|word| word.eq_ignore_ascii_case("script"));
+            out.push_str(&rest[..at]);
+            out.push_str(if script { "</" } else { "<\\/" });
+            rest = after;
+        }
+        out.push_str(rest);
+        code = out;
+    }
+    Ok(code)
+}
+
+/// Whether `word` occurs in `source` as a whole word, in code, a string or a comment.
+fn mentions(source: &str, word: &str) -> bool {
+    let is_part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    source.match_indices(word).any(|(at, _)| {
+        !source[..at].chars().next_back().is_some_and(is_part)
+            && !source[at + word.len()..].chars().next().is_some_and(is_part)
+    })
+}
+
+/// The `n`th temporary name tsc hands out in a file: `_a` to `_z` without `_i` and `_n`,
+/// which it keeps for loops, then `_0`, `_1`, ...
+fn temporary_name(n: usize) -> String {
+    let count = (0..).filter(|c| *c != 8 && *c != 13).nth(n).unwrap_or(0);
+    if count < 26 {
+        format!("_{}", char::from(b'a' + count as u8))
+    } else {
+        format!("_{}", count - 26)
+    }
+}
+
+/// tsc's ES2015 module transform: `export * as ns from "x"` becomes
+/// `import * as ns_1 from "x"; export { ns_1 as ns };`, `export * as default` ends in
+/// `export default default_1`, and a string name gets a temporary (`_a`). tsc takes the
+/// first name nothing in the file uses; when the file already mentions the name it would
+/// try first, the statement's span is returned and the file is refused rather than the
+/// rest of tsc's choice guessed.
+fn rewrite_export_star_as<'a>(allocator: &'a Allocator, program: &mut Program<'a>, source: &str) -> Result<(), Span> {
+    let rewritten = |statement: &Statement| matches!(statement, Statement::ExportAllDeclaration(export) if export.exported.is_some());
+    if !program.body.iter().any(rewritten) {
+        return Ok(());
+    }
+    let ast = AstBuilder::new(allocator);
+    let body = program.body.take_in(&allocator);
+    let mut out = ArenaVec::with_capacity_in(body.len() + 1, &allocator);
+    let mut temporaries = 0;
+    for statement in body {
+        let Statement::ExportAllDeclaration(mut export) = statement else {
+            out.push(statement);
+            continue;
+        };
+        let Some(exported) = export.exported.take() else {
+            out.push(Statement::ExportAllDeclaration(export));
+            continue;
+        };
+        let span = export.span;
+        let local = match &exported {
+            ModuleExportName::StringLiteral(_) => {
+                temporaries += 1;
+                temporary_name(temporaries - 1)
+            }
+            name => format!("{}_1", name.name()),
+        };
+        if mentions(source, &local) {
+            return Err(span);
+        }
+        let local: &'a str = allocator.alloc_str(&local);
+        let namespace = ImportDeclarationSpecifier::new_import_namespace_specifier(
+            span,
+            BindingIdentifier::new(span, local, &ast),
+            &ast,
+        );
+        out.push(Statement::new_import_declaration(
+            span,
+            Some(ArenaVec::from_iter_in([namespace], &allocator)),
+            export.source.take_in(&allocator),
+            None,
+            export.with_clause.take(),
+            ImportOrExportKind::Value,
+            &ast,
+        ));
+        if matches!(&exported, ModuleExportName::IdentifierName(name) if name.name == "default") {
+            out.push(Statement::new_export_default_declaration(
+                span,
+                ExportDefaultDeclarationKind::new_identifier(span, local, &ast),
+                &ast,
+            ));
+        } else {
+            let specifier = ExportSpecifier::new(
+                span,
+                ModuleExportName::IdentifierReference(IdentifierReference::new(span, local, &ast)),
+                exported,
+                ImportOrExportKind::Value,
+                &ast,
+            );
+            out.push(Statement::new_export_named_declaration(
+                span,
+                ArenaVec::from_iter_in([specifier], &allocator),
+                ImportOrExportKind::Value,
+                &ast,
+            ));
+        }
+    }
+    program.body = out;
+    Ok(())
+}
+
 /// The targets of the `/// <reference path="..." />` lines that open a file.
 fn reference_paths(source: &str) -> Vec<String> {
     let mut found = Vec::new();
@@ -366,6 +595,7 @@ pub fn scan_declaration(path: &Path, source: &str) -> Result<(Vec<String>, Vec<S
         refused: None,
         specifiers: Vec::new(),
         import_meta: false,
+        jsx: false,
     };
     scan.visit_program(&parsed.program);
     Ok((scan.specifiers, reference_paths(source)))
@@ -382,9 +612,9 @@ pub fn transpile(path: &Path, source: &str, options: Options) -> Result<Output, 
         )
     };
     let source_type = SourceType::from_path(path).map_err(|e| format!("{shown}: {e}"))?;
-    if source_type.is_jsx() {
+    if source_type.is_jsx() && !options.keep_jsx {
         return Err(format!(
-            "{shown}: kite build does not compile JSX yet; use tsc for this project"
+            "{shown}: kite build compiles JSX only when compilerOptions.jsx is \"preserve\" or \"react-native\"; use tsc for this project"
         ));
     }
     let allocator = Allocator::default();
@@ -405,6 +635,7 @@ pub fn transpile(path: &Path, source: &str, options: Options) -> Result<Output, 
         refused: None,
         specifiers: Vec::new(),
         import_meta: false,
+        jsx: false,
     };
     scan.visit_program(&program);
     if let Some((span, what)) = scan.refused {
@@ -427,12 +658,40 @@ pub fn transpile(path: &Path, source: &str, options: Options) -> Result<Output, 
             "an export of a `declare`d name, which tsc keeps although nothing defines it",
         ));
     }
+    if scan.jsx && !options.verbatim_module_syntax {
+        // JSX counts as a use of `React` (the root of the JSX factory), which keeps an import
+        // of it. oxc goes by the name and tsc by what the name means where the JSX is, and
+        // a pragma comment names another factory: either way the two could elide differently.
+        if source.contains("@jsx") {
+            return Err(format!(
+                "{shown}: a JSX pragma comment (@jsx...) without verbatimModuleSyntax, which decides which imports \
+                 tsc keeps; use tsc for this project"
+            ));
+        }
+        if scoping.symbol_names().filter(|name| *name == "React").count() > 1 {
+            return Err(format!(
+                "{shown}: `React` is declared more than once, and JSX keeps an import of it only where it \
+                 means that import; use tsc for this project"
+            ));
+        }
+    }
     // Nothing is lowered: only targets where tsc lowers nothing either are accepted.
     let mut transform = TransformOptions::from_target("esnext")?;
     transform.typescript.only_remove_type_imports = options.verbatim_module_syntax;
+    // No JSX transform either: tsc writes no `displayName` into `createReactClass({...})`
+    // calls, which oxc's React display-name pass does even in a file without JSX.
+    transform.jsx = JsxOptions::disable();
     let transformed = Transformer::new(&allocator, path, &transform).build_with_scoping(scoping, &mut program);
     if let Some(error) = transformed.diagnostics.first() {
         return Err(format!("{shown}: {error}"));
+    }
+    if options.es2015_modules
+        && let Err(span) = rewrite_export_star_as(&allocator, &mut program, source)
+    {
+        return Err(refusal(
+            span,
+            "an `export * as` that tsc rewrites at module ES2015 with a name this file already uses",
+        ));
     }
     let still_module_syntax = program.body.iter().any(is_module_statement);
 
@@ -451,7 +710,9 @@ pub fn transpile(path: &Path, source: &str, options: Options) -> Result<Output, 
         .with_options(print)
         .with_source_text(source)
         .build(&program);
-    let mut code = printed.code;
+    let mut code = restore_spellings(&program, source, printed.code).map_err(|what| {
+        format!("{shown}: {what}, which kite build cannot print as tsc does; use tsc for this project")
+    })?;
     let mut map = match printed.map {
         None => None,
         Some(generated) => {
@@ -473,7 +734,16 @@ pub fn transpile(path: &Path, source: &str, options: Options) -> Result<Output, 
         // A module with nothing left to import or export stays a module.
         code.push_str("export {};\n");
     }
-    if !is_module && options.always_strict && !strict_already {
+    let script = !is_module && !strict_already;
+    if script && options.always_strict.is_none() {
+        return Err(format!(
+            "{shown}: this file is a script (no import or export), which TypeScript 5 starts without \
+             \"use strict\" unless alwaysStrict or strict is set, and 6 and 7 start with it. No typescript is \
+             installed for this project, so kite build cannot tell which applies; set \"alwaysStrict\": true, \
+             or install typescript in the project"
+        ));
+    }
+    if script && options.always_strict == Some(true) {
         // A script is put in strict mode, after a hashbang line if there is one.
         let at = if hashbang {
             code.find('\n').map_or(code.len(), |i| i + 1)
@@ -510,11 +780,13 @@ mod tests {
     const VERBATIM: Options = Options {
         verbatim_module_syntax: true,
         esnext: false,
-        always_strict: true,
+        always_strict: Some(true),
         force_module: false,
         remove_comments: false,
         source_maps: SourceMaps::None,
         inline_sources: false,
+        es2015_modules: false,
+        keep_jsx: false,
     };
     const LOOSE: Options = Options {
         verbatim_module_syntax: false,
@@ -595,7 +867,7 @@ mod tests {
             1
         );
         let sloppy = Options {
-            always_strict: false,
+            always_strict: Some(false),
             ..VERBATIM
         };
         assert_eq!(
@@ -622,6 +894,15 @@ mod tests {
         for (source, what) in [
             ("export const a = 1;\nenum E { A }\n", "an enum"),
             ("namespace N { export const a = 1; }\n", "a namespace"),
+            ("namespace N { export type T = 1; const enum E { A } }\n", "a namespace"),
+            ("namespace N { ; }\n", "a namespace"),
+            ("namespace N { \"use strict\"; }\n", "a namespace"),
+            ("namespace N { declare const a: number; }\n", "a namespace"),
+            ("namespace N { type T = 1; export type { T as U }; }\n", "a namespace"),
+            (
+                "namespace N.M { export namespace O { export function f() {} } }\n",
+                "a namespace",
+            ),
             (
                 "function d(_: unknown) {}\n@d class C {}\nexport { C };\n",
                 "a decorator",
@@ -699,10 +980,137 @@ mod tests {
     }
 
     #[test]
+    fn export_star_as_is_rewritten_at_module_es2015() {
+        let es2015 = Options {
+            es2015_modules: true,
+            ..LOOSE
+        };
+        let source = "export * as ns from \"./a.js\";\nexport * as default from \"./b.js\";\n\
+            export * as \"s n\" from \"./c.js\" with { type: \"x\" };\nexport * from \"./d.js\";\nexport type * as t from \"./e.js\";\n";
+        assert_eq!(
+            compile(source, es2015).unwrap().code,
+            "import * as ns_1 from \"./a.js\";\nexport { ns_1 as ns };\nimport * as default_1 from \"./b.js\";\n\
+             export default default_1;\nimport * as _a from \"./c.js\" with { type: \"x\" };\nexport { _a as \"s n\" };\n\
+             export * from \"./d.js\";\n"
+        );
+        // Later module settings keep it as written.
+        assert!(compile(source, LOOSE).unwrap().code.starts_with("export * as ns from"));
+        // A name tsc would have to step past is refused, not guessed.
+        let error = compile("export * as ns from \"./a.js\";\nexport const ns_1 = 1;\n", es2015).unwrap_err();
+        assert!(
+            error.contains("export * as") && error.starts_with("src/a.ts:1: "),
+            "{error}"
+        );
+        assert!(compile("export * as ns from \"./a.js\";\nexport const xns_1 = 1;\n", es2015).is_ok());
+    }
+
+    #[test]
+    fn temporary_names_skip_the_ones_tsc_keeps_for_loops() {
+        let names: Vec<String> = (0..26).map(temporary_name).collect();
+        assert_eq!(names[..9], ["_a", "_b", "_c", "_d", "_e", "_f", "_g", "_h", "_j"]);
+        assert_eq!(names[11], "_m");
+        assert_eq!(names[12], "_o");
+        assert_eq!(names[23], "_z");
+        assert_eq!(names[24], "_0");
+    }
+
+    #[test]
+    fn import_source_is_refused() {
+        let error = compile("import source s from \"./a.js\";\nexport { s };\n", LOOSE).unwrap_err();
+        assert!(error.contains("import source"), "{error}");
+    }
+
+    #[test]
+    fn regex_flags_and_script_close_tags_are_printed_as_written() {
+        let out = js(
+            "export const r = /a/mg;\nexport const s = /c/gm;\nexport const q = [/b/ysm, /b/ysm];\n\
+            export const t = `</script>${1}</Script>`;\nexport const u = \"</SCRIPT>\";\n// </script> in a comment\n",
+        );
+        for written in [
+            "/a/mg;",
+            "/c/gm;",
+            "[/b/ysm, /b/ysm]",
+            "`</script>${1}</Script>`",
+            "\"</SCRIPT>\"",
+        ] {
+            assert!(out.contains(written), "{written}: {out}");
+        }
+        // A backslash the source wrote stays when nothing else needs undoing.
+        assert!(js("export const u = \"<\\/script>\";\n").contains("<\\/script>"));
+        // Where the text cannot tell which is which, the file is refused.
+        for source in [
+            "export const t = `</script>`;\nexport const u = \"<\\/script>\";\n",
+            "export const r = /a/mg;\nexport const s = \"/a/gm\";\n",
+            "export const r = /a/mg;\nexport const s = /a/gm;\nexport const q = /a/gm;\n// /a/gm\n",
+        ] {
+            let error = compile(source, VERBATIM).unwrap_err();
+            assert!(error.contains("cannot print as tsc does"), "{source}: {error}");
+        }
+    }
+
+    #[test]
+    fn namespaces_of_types_only_are_erased() {
+        let source = "import { A } from \"./a.js\";\nexport namespace N { export type T = A; export interface I {} \
+            namespace Deep.Er { type U = 1; } }\nnamespace Empty {}\nexport type X = N.T;\n";
+        assert_eq!(compile(source, LOOSE).unwrap().code, "export {};\n");
+        assert_eq!(js(source), "import { A } from \"./a.js\";\n");
+        // A script stays a script.
+        assert_eq!(
+            js("namespace Only { export interface I {} }\nlet s: Only.I = {};\n"),
+            "\"use strict\";\nlet s = {};\n"
+        );
+    }
+
+    #[test]
+    fn create_react_class_calls_are_left_alone() {
+        let source = "declare function createReactClass(spec: object): unknown;\n\
+            export const Widget = createReactClass({ render() { return null; } });\n";
+        assert!(!js(source).contains("displayName"), "{}", js(source));
+    }
+
+    #[test]
     fn syntax_errors_and_jsx_are_reported() {
         assert!(compile("export const = ;\n", LOOSE).is_err());
         let error = transpile(Path::new("a.tsx"), "export const a = 1;\n", LOOSE).unwrap_err();
         assert!(error.contains("JSX"), "{error}");
+    }
+
+    #[test]
+    fn kept_jsx_only_loses_its_types() {
+        let tsx = |source: &str, options: Options| {
+            let options = Options {
+                keep_jsx: true,
+                ..options
+            };
+            transpile(Path::new("src/a.tsx"), source, options).map(|output| output.code)
+        };
+        let source = "import React from \"react\";\nimport { label, type P } from \"./p.js\";\n\
+            export const A = (p: P) => <a title='x\"y' data-x={label as string}>{p.n!} &amp; more   text<>{1}</></a>;\n\
+            export const G = <T,>(x: T) => x;\n";
+        let out = tsx(source, LOOSE).unwrap();
+        // React stays: the JSX uses it, as tsc counts it. The types go.
+        assert!(
+            out.starts_with("import React from \"react\";\nimport { label } from \"./p.js\";\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("<a title='x\"y' data-x={label}>{p.n} &amp; more   text<>{1}</></a>"),
+            "{out}"
+        );
+        assert!(out.contains("export const G = (x) => x;"), "{out}");
+        // Without JSX, an unused React import is dropped like any other.
+        assert_eq!(
+            tsx("import React from \"react\";\nexport const a = 1;\n", LOOSE).unwrap(),
+            "export const a = 1;\n"
+        );
+        // Where tsc and oxc could keep different imports, the file is refused.
+        for source in [
+            "/** @jsx h */\nimport { h } from \"preact\";\nexport const a = <b />;\n",
+            "import React from \"react\";\nexport const f = (React: unknown) => <b>{React}</b>;\n",
+        ] {
+            assert!(tsx(source, LOOSE).is_err(), "{source}");
+            assert!(tsx(source, VERBATIM).is_ok(), "{source}");
+        }
     }
 
     #[test]
@@ -756,7 +1164,7 @@ mod tests {
             script,
             Options {
                 source_maps: SourceMaps::File,
-                always_strict: false,
+                always_strict: Some(false),
                 ..LOOSE
             },
         )

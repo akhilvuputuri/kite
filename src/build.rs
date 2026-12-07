@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::pool;
 use crate::transpile::{self, Names, Output};
-use crate::tsconfig::{self, Project, normalize};
+use crate::tsconfig::{self, Project, RootDefault, normalize};
 
 pub struct BuildOptions {
     /// Where the command was run.
@@ -75,18 +75,23 @@ fn output_extension(
             "{shown}: kite build writes ES modules only, not .cts files; use tsc for this project"
         ));
     }
-    if name.ends_with(".tsx") {
-        return Err(format!(
-            "{shown}: kite build does not compile JSX yet; use tsc for this project"
-        ));
-    }
+    let extension = if name.ends_with(".tsx") {
+        project.jsx_extension.ok_or_else(|| {
+            format!(
+                "{shown}: kite build compiles JSX only when compilerOptions.jsx is \"preserve\" or \"react-native\"; \
+                 use tsc for this project"
+            )
+        })?
+    } else {
+        "js"
+    };
     if project.node_modules_format && !package_is_module(source.parent().unwrap_or(Path::new("/")), modules) {
         return Err(format!(
             "{shown}: tsc compiles this file to CommonJS, because its package.json does not say \
              \"type\": \"module\". kite build writes ES modules only; use tsc for this project"
         ));
     }
-    Ok("js")
+    Ok(extension)
 }
 
 /// The files a module specifier could mean, in the order tsc tries them.
@@ -322,10 +327,25 @@ pub fn build(options: &BuildOptions) -> Result<u8, String> {
     let compiled = compile_all(&project, options.jobs)?;
 
     let sources: Vec<PathBuf> = compiled.keys().cloned().collect();
-    let root_dir = match (&project.root_dir, sources.is_empty()) {
-        (Some(set), _) => set.clone(),
-        (None, true) => project.out_dir.clone(),
-        (None, false) => common_dir(&sources),
+    let root_dir = match (&project.root_dir, sources.is_empty(), project.root_default) {
+        (Some(set), _, _) => set.clone(),
+        (None, true, _) => project.out_dir.clone(),
+        (None, false, RootDefault::CommonDir) => common_dir(&sources),
+        (None, false, RootDefault::ConfigDir) => project.config_dir.clone(),
+        (None, false, RootDefault::Undecided) => {
+            let common = common_dir(&sources);
+            if common != project.config_dir {
+                return Err(format!(
+                    "rootDir is not set, and TypeScript 5 lays out {} from {} but 6 and 7 from {}. No typescript \
+                     is installed for this project, so kite build cannot tell which applies; set rootDir, or \
+                     install typescript in the project",
+                    project.out_dir.display(),
+                    common.display(),
+                    project.config_dir.display()
+                ));
+            }
+            common
+        }
     };
     let mut files = Vec::with_capacity(compiled.len());
     for (source, result) in compiled {
@@ -479,6 +499,8 @@ mod tests {
                 ("src/unused.ts", "export const unused = 1;\n"),
                 ("lib/mapped.ts", "export const m = 1;\n"),
                 ("lib/by-base-url.ts", "export const b = 1;\n"),
+                // TypeScript 5: baseUrl is followed, and outDir mirrors the folder the sources share.
+                ("node_modules/typescript/package.json", "{ \"version\": \"5.9.3\" }"),
             ],
         );
         assert_eq!(run(&dir, None), Ok(0));
@@ -633,6 +655,31 @@ mod tests {
         assert!(run(&cts, None).unwrap_err().contains(".cts"));
         fs::remove_dir_all(cts).unwrap();
 
+        // JSX: refused unless kept as written, and then only as an ES module.
+        let tsx = project(
+            "tsx",
+            &[
+                MODULE,
+                ("tsconfig.json", CONFIG),
+                ("src/a.tsx", "export const a = <b />;\n"),
+            ],
+        );
+        assert!(
+            run(&tsx, None)
+                .unwrap_err()
+                .contains("\"preserve\" or \"react-native\"")
+        );
+        let preserve = CONFIG.replace("\"sourceMap\": true", "\"sourceMap\": true, \"jsx\": \"preserve\"");
+        fs::write(tsx.join("tsconfig.json"), &preserve).unwrap();
+        assert_eq!(run(&tsx, None), Ok(0));
+        assert_eq!(
+            fs::read_to_string(tsx.join("dist/a.jsx")).unwrap(),
+            "export const a = <b />;\n//# sourceMappingURL=a.jsx.map"
+        );
+        fs::remove_file(tsx.join("package.json")).unwrap();
+        assert!(run(&tsx, None).unwrap_err().contains("CommonJS"));
+        fs::remove_dir_all(tsx).unwrap();
+
         let empty = project("empty", &[MODULE, ("tsconfig.json", CONFIG), ("src/note.txt", "")]);
         assert!(run(&empty, None).unwrap_err().contains("no TypeScript files"));
         fs::remove_dir_all(empty).unwrap();
@@ -640,6 +687,55 @@ mod tests {
         let missing = project("none", &[("src/a.ts", "export const a = 1;\n")]);
         assert!(run(&missing, Some(".")).is_err());
         fs::remove_dir_all(missing).unwrap();
+    }
+
+    #[test]
+    fn the_layout_and_strictness_follow_the_installed_typescript() {
+        let config = r#"{ "compilerOptions": { "target": "ES2022", "module": "ESNext",
+            "isolatedModules": true, "outDir": "dist" }, "include": ["src"] }"#;
+        let dir = project(
+            "versions",
+            &[
+                MODULE,
+                ("tsconfig.json", config),
+                ("src/a.ts", "export const a = 1;\n"),
+                ("src/script.ts", "const s = 1;\n"),
+            ],
+        );
+        // None installed: TypeScript 5 starts the script without "use strict", 6 with it.
+        assert!(run(&dir, None).unwrap_err().contains("set \"alwaysStrict\": true"));
+        // With that settled, 5 would still write dist/a.js and 6 dist/src/a.js.
+        fs::write(
+            dir.join("tsconfig.json"),
+            config.replace("\"outDir\"", "\"alwaysStrict\": true, \"outDir\""),
+        )
+        .unwrap();
+        assert!(run(&dir, None).unwrap_err().contains("set rootDir"));
+        assert!(!dir.join("dist").exists());
+        fs::write(dir.join("tsconfig.json"), config).unwrap();
+
+        let install = |version: &str| {
+            fs::create_dir_all(dir.join("node_modules/typescript")).unwrap();
+            fs::write(
+                dir.join("node_modules/typescript/package.json"),
+                format!("{{ \"version\": \"{version}\" }}"),
+            )
+            .unwrap();
+            let _ = fs::remove_dir_all(dir.join("dist"));
+            assert_eq!(run(&dir, None), Ok(0));
+        };
+        install("5.9.3");
+        assert_eq!(
+            fs::read_to_string(dir.join("dist/script.js")).unwrap(),
+            "const s = 1;\n"
+        );
+        install("6.0.3");
+        assert!(dir.join("dist/src/a.js").is_file());
+        assert_eq!(
+            fs::read_to_string(dir.join("dist/src/script.js")).unwrap(),
+            "\"use strict\";\nconst s = 1;\n"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
