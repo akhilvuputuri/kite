@@ -57,6 +57,9 @@ pub struct Registry {
     shared: Arc<Shared>,
     started: Mutex<bool>,
     before: Option<String>,
+    /// Whether any packument was asked for (fetched, from the cache, or
+    /// queued ahead of the resolver).
+    asked: std::sync::atomic::AtomicBool,
 }
 
 const WORKERS: usize = 24;
@@ -90,8 +93,15 @@ impl Registry {
                 hinted: Mutex::new(HashSet::new()),
             }),
             started: Mutex::new(false),
+            asked: std::sync::atomic::AtomicBool::new(false),
             before,
         }
+    }
+
+    /// Whether this resolution depended on registry metadata, which can
+    /// change between runs (and is cached for only five minutes).
+    pub fn consulted(&self) -> bool {
+        self.asked.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn load(cache_dir: &PathBuf, name: &str, attempts: u32) -> Result<Packument, String> {
@@ -218,6 +228,11 @@ impl Registry {
     /// A wrong guess costs at most some requests; what the resolver later
     /// asks for and gets is unchanged.
     pub fn prefetch(&self, deps: impl IntoIterator<Item = (String, String)>) {
+        let mut deps = deps.into_iter().peekable();
+        if deps.peek().is_none() {
+            return;
+        }
+        self.asked.store(true, std::sync::atomic::Ordering::Relaxed);
         self.start_workers();
         for (name, spec) in deps {
             self.shared.want(&name, &spec, true);
@@ -225,6 +240,7 @@ impl Registry {
     }
 
     pub fn packument(&self, name: &str) -> Result<Arc<Packument>, String> {
+        self.asked.store(true, std::sync::atomic::Ordering::Relaxed);
         self.start_workers();
         self.shared.enqueue(name, true, false);
         let mut done = self.shared.done.lock().unwrap();

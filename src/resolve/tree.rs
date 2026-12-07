@@ -233,46 +233,54 @@ impl Tree {
         for e in std::mem::take(&mut self.nodes[id].edges_out) {
             self.edges[e].detached = true;
         }
-        let pkg = self.nodes[id].package.clone();
-        let deps = |field: &str| -> Vec<(String, String)> {
-            pkg.get(field)
-                .and_then(Value::as_object)
-                .map(|m| {
-                    m.iter()
-                        .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let peer_meta = pkg.get("peerDependenciesMeta").and_then(Value::as_object);
-        let is_optional_peer = |name: &str| {
-            peer_meta
-                .and_then(|m| m.get(name))
-                .and_then(|v| v.get("optional"))
-                .and_then(Value::as_bool)
-                == Some(true)
-        };
-        let peers = deps("peerDependencies");
-        for (name, spec) in &peers {
-            if !is_optional_peer(name) {
-                self.add_edge(id, EdgeType::Peer, name, spec);
+        // The edges in the order they are added, read from a borrowed
+        // package (it can be large; a copy per node adds up).
+        let mut wanted: Vec<(EdgeType, String, String)> = Vec::new();
+        {
+            let pkg = &self.nodes[id].package;
+            let deps = |field: &str| -> Vec<(String, String)> {
+                pkg.get(field)
+                    .and_then(Value::as_object)
+                    .map(|m| {
+                        m.iter()
+                            .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let peer_meta = pkg.get("peerDependenciesMeta").and_then(Value::as_object);
+            let is_optional_peer = |name: &str| {
+                peer_meta
+                    .and_then(|m| m.get(name))
+                    .and_then(|v| v.get("optional"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            };
+            let peers = deps("peerDependencies");
+            for (name, spec) in &peers {
+                if !is_optional_peer(name) {
+                    wanted.push((EdgeType::Peer, name.clone(), spec.clone()));
+                }
+            }
+            for (name, spec) in peers {
+                if is_optional_peer(&name) {
+                    wanted.push((EdgeType::PeerOptional, name, spec));
+                }
+            }
+            for (name, spec) in deps("dependencies") {
+                wanted.push((EdgeType::Prod, name, spec));
+            }
+            for (name, spec) in deps("optionalDependencies") {
+                wanted.push((EdgeType::Optional, name, spec));
+            }
+            if load_dev {
+                for (name, spec) in deps("devDependencies") {
+                    wanted.push((EdgeType::Dev, name, spec));
+                }
             }
         }
-        for (name, spec) in &peers {
-            if is_optional_peer(name) {
-                self.add_edge(id, EdgeType::PeerOptional, name, spec);
-            }
-        }
-        for (name, spec) in deps("dependencies") {
-            self.add_edge(id, EdgeType::Prod, &name, &spec);
-        }
-        for (name, spec) in deps("optionalDependencies") {
-            self.add_edge(id, EdgeType::Optional, &name, &spec);
-        }
-        if load_dev {
-            for (name, spec) in deps("devDependencies") {
-                self.add_edge(id, EdgeType::Dev, &name, &spec);
-            }
+        for (ty, name, spec) in wanted {
+            self.add_edge(id, ty, &name, &spec);
         }
         self.changed();
     }

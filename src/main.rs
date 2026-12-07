@@ -5,6 +5,7 @@ mod config;
 mod dirfd;
 mod dns;
 mod extract;
+mod fastpath;
 mod fetch;
 mod graph;
 mod install;
@@ -309,6 +310,7 @@ fn real_main() -> Result<u8, String> {
                 update: if mode == "update" { Some(names) } else { None },
                 lockfile_only,
                 before,
+                settings: format!("{cfg:?}"),
             })?;
             Ok(0)
         }

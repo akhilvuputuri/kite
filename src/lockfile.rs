@@ -68,7 +68,7 @@ impl Lockfile {
 
     pub fn parse(text: &str) -> Result<Self, String> {
         let value: Value = serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
-        let Value::Object(raw) = value else {
+        let Value::Object(mut raw) = value else {
             return Err("lockfile is not a JSON object".into());
         };
         match raw.get("lockfileVersion").and_then(Value::as_u64) {
@@ -80,15 +80,18 @@ impl Lockfile {
             }
             None => return Err("lockfileVersion is missing".into()),
         }
-        let packages = raw
-            .get("packages")
-            .and_then(Value::as_object)
-            .ok_or("lockfile has no \"packages\" object")?;
+        // Each entry takes its own map out of `packages` instead of a copy.
+        // Every reader of `raw` skips `packages`, and shift_remove keeps the
+        // other keys in order.
+        let packages = match raw.shift_remove("packages") {
+            Some(Value::Object(p)) => p,
+            _ => return Err("lockfile has no \"packages\" object".into()),
+        };
         let mut entries = Vec::with_capacity(packages.len());
         for (path, value) in packages {
-            let obj = value
-                .as_object()
-                .ok_or_else(|| format!("packages[{path:?}] is not an object"))?;
+            let Value::Object(obj) = value else {
+                return Err(format!("packages[{path:?}] is not an object"));
+            };
             entries.push(parse_entry(path, obj)?);
         }
         Ok(Lockfile { raw, entries })
@@ -122,12 +125,13 @@ fn text(obj: &Map<String, Value>, key: &str) -> Option<String> {
     obj.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
-fn parse_entry(path: &str, obj: &Map<String, Value>) -> Result<Entry, String> {
+fn parse_entry(path: String, raw: Map<String, Value>) -> Result<Entry, String> {
     if path.split('/').any(|part| part == ".." || part == ".") || path.starts_with('/') {
         return Err(format!("unsafe package location {path:?}"));
     }
+    let obj = &raw;
     Ok(Entry {
-        path: path.to_string(),
+        path,
         version: text(obj, "version"),
         resolved: text(obj, "resolved"),
         integrity: text(obj, "integrity"),
@@ -145,7 +149,7 @@ fn parse_entry(path: &str, obj: &Map<String, Value>) -> Result<Entry, String> {
         dependencies: keys(obj, "dependencies"),
         optional_dependencies: keys(obj, "optionalDependencies"),
         peer_dependencies: keys(obj, "peerDependencies"),
-        raw: obj.clone(),
+        raw,
     })
 }
 

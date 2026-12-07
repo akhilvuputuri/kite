@@ -303,3 +303,24 @@ jobs:
           echo "$out"
           echo "$out" | grep -q "(0 downloaded)"
           KITE_STORE="$s" PARITY_WORK=$(mktemp -d) harness/parity.sh tests/fixtures/chief "$BIN" --omit=dev
+      - name: The no-op fast path is taken only when npm install would change nothing
+        run: |
+          N=harness/noop-parity.sh
+          F=tests/fixtures
+          failed=0
+          run() { export PARITY_WORK=$(mktemp -d); "$@" || failed=1; rm -rf "$PARITY_WORK"; }
+          run $N $F/chief "$BIN" noop fast true
+          run $N $F/chief "$BIN" deleted slow 'rm -rf node_modules/zod'
+          run $N $F/chief "$BIN" deleted-bin slow 'rm node_modules/.bin/semver'
+          run $N $F/chief "$BIN" deleted-manifest slow 'rm node_modules/zod/package.json'
+          run $N $F/chief "$BIN" extraneous slow 'mkdir node_modules/zz-extra && echo "{\"name\":\"zz-extra\",\"version\":\"1.0.0\"}" > node_modules/zz-extra/package.json'
+          run env RECORD_ARGS= $N $F/chief "$BIN" add slow true is-number@7.0.0
+          run $N $F/chief "$BIN" link-manifest slow 'node -e "const f=\"coding_runtime_pi/package.json\";const p=JSON.parse(require(\"fs\").readFileSync(f));p.version=\"0.1.7\";require(\"fs\").writeFileSync(f,JSON.stringify(p,null,2)+\"\n\")"'
+          run env RECORD_ARGS= $N $F/chief "$BIN" omit-dev slow true --omit=dev
+          run $N $F/chief "$BIN" touched slow 'touch node_modules/zod'
+          run env KITE_ENV=KITE_X=1 $N $F/chief "$BIN" kite-env slow true
+          run $N $F/chief "$BIN" stray-folder slow 'mkdir node_modules/zz-empty'
+          run $N $F/chief "$BIN" stray-file slow 'touch node_modules/zz-file'
+          run $N $F/chief "$BIN" stray-nested slow 'mkdir -p node_modules/zod/node_modules/empty'
+          run $N $F/chief "$BIN" npmrc slow 'echo "save-exact=true" > .npmrc'
+          exit $failed

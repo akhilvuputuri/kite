@@ -66,6 +66,8 @@ pub struct Builder<'r> {
     flags_suspect: bool,
     /// Root dependency names added by the user, for saving package.json.
     pub added: Vec<(String, SaveType)>,
+    /// Project files read (linked folders' package.json), for the no-op check.
+    pub reads: crate::fastpath::Reads,
 }
 
 /// read-package-json-fast normalisation for a root or link-target manifest.
@@ -106,10 +108,11 @@ pub fn normalize_root_package(mut pkg: Map<String, Value>) -> Map<String, Value>
     pkg
 }
 
-fn read_package(dir: &str) -> Map<String, Value> {
-    std::fs::read_to_string(format!("{dir}/package.json"))
+fn read_package(reads: &crate::fastpath::Reads, dir: &str) -> Map<String, Value> {
+    reads
+        .read(std::path::Path::new(&format!("{dir}/package.json")))
         .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|t| serde_json::from_slice::<Value>(&t).ok())
         .and_then(|v| v.as_object().cloned())
         .map(normalize_root_package)
         .unwrap_or_default()
@@ -155,6 +158,7 @@ impl<'r> Builder<'r> {
             meta_from_disk: lock.is_some(),
             flags_suspect: false,
             added: Vec::new(),
+            reads: Default::default(),
         };
         if let (Some(lock), false) = (lock, update_all) {
             b.load_virtual(project, lock)?;
@@ -186,7 +190,7 @@ impl<'r> Builder<'r> {
                 p.entry("name").or_insert_with(|| Value::String(location_name(&e.path)));
                 p
             } else {
-                let mut p = read_package(&path);
+                let mut p = read_package(&self.reads, &path);
                 if p.is_empty() {
                     p = e.raw.clone();
                 }
@@ -227,7 +231,7 @@ impl<'r> Builder<'r> {
                     self.t.add_node(NewNode {
                         name: target_loc.rsplit('/').next().unwrap_or("").to_string(),
                         path: path.clone(),
-                        package: read_package(&path),
+                        package: read_package(&self.reads, &path),
                         resolved: None,
                         integrity: None,
                         load_dev: true,
@@ -516,7 +520,7 @@ impl<'r> Builder<'r> {
         let spec = npa::parse(name, spec_text)?;
         if let Spec::Directory { path } = &spec {
             let real = npa::resolve_path(base, path);
-            let package = read_package(&real);
+            let package = read_package(&self.reads, &real);
             let target = self.t.add_node(NewNode {
                 name: real.rsplit('/').next().unwrap_or("").to_string(),
                 path: real.clone(),
