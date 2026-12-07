@@ -709,10 +709,25 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
     }
     mark("clear");
 
+    // `ci` just emptied the root node_modules, so nothing is at a package
+    // location directly inside it until this run places it there: no
+    // lookups, removals or bin unlinks are needed. Not where two locations
+    // differ only in case (one folder on a case-insensitive filesystem),
+    // not for links, and not for nested locations, which are inside a
+    // package folder this run just filled.
+    let fresh_tree = mode == Mode::Clean && {
+        let mut lower = HashSet::new();
+        plan.install
+            .iter()
+            .all(|&i| lower.insert(lock.entries[i].path.to_lowercase()))
+    };
     let place = |i: usize, pkg: Option<&crate::store::StoredPackage>| -> Result<(), String> {
         let e = &lock.entries[i];
         let dest = dir.join(&e.path);
-        if let Some(parent) = dest.parent() {
+        let fresh = fresh_tree && !e.link && depth(&e.path) == 1 && e.path.starts_with("node_modules/");
+        if let Some(parent) = dest.parent()
+            && !(fresh && parent == root_nm)
+        {
             link::mkdirp(parent, umask).map_err(|err| format!("{}: {err}", parent.display()))?;
         }
         // A replaced package keeps its nested node_modules (unchanged
@@ -720,7 +735,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
         // Only a real package folder qualifies: through a symlinked package
         // the path would reach the link target's own node_modules.
         let nested = dest.join("node_modules");
-        let is_real_dir = fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir());
+        let is_real_dir = !fresh && fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir());
         let mut kept = None;
         let mut kept_in_place = false;
         if !e.link && is_real_dir && fs::symlink_metadata(&nested).is_ok_and(|m| m.is_dir()) {
@@ -742,12 +757,12 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
         let replace = || -> Result<(), String> {
             if kept_in_place {
                 remove_contents_except(&dest, "node_modules").map_err(|err| format!("{}: {err}", dest.display()))?;
-            } else {
+            } else if !fresh {
                 remove_path(&dest).map_err(|err| format!("{}: {err}", dest.display()))?;
             }
             // The old version's bin links and the new one's are recreated,
             // so targets are made executable again and dropped bins vanish.
-            if let Some(nm) = bins::node_modules_of(&e.path) {
+            if !fresh && let Some(nm) = bins::node_modules_of(&e.path) {
                 let old = old_bins.get(&e.path).cloned().unwrap_or_default();
                 for (name, _) in bins_of(e).into_iter().chain(old) {
                     let _ = fs::remove_file(dir.join(nm).join(".bin").join(name));

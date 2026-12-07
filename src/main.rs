@@ -2,6 +2,7 @@ mod bins;
 mod build;
 mod collate;
 mod config;
+mod dirfd;
 mod dns;
 mod extract;
 mod fetch;

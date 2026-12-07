@@ -11,10 +11,11 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::dirfd::Dir;
 use crate::extract::{ExtractedFile, dir_mode};
 use crate::link_policy::{self, How};
 
@@ -45,16 +46,20 @@ pub fn materialize(
     }
     let dmode = dir_mode(umask);
     create_dir(dest, dmode)?;
-    let mut made: HashSet<PathBuf> = HashSet::new();
-    made.insert(dest.to_path_buf());
+    if files.is_empty() {
+        return Ok(());
+    }
+    // Every call below is relative to the two package folders, so the
+    // kernel walks only the path inside the package.
+    let from = Dir::open(src)?;
+    let to = Dir::open(dest)?;
+    let mut made: HashSet<&str> = HashSet::new();
     let mut marked = false;
     let mut copy_only = private || how != How::Hardlink;
     for file in files {
-        let target = dest.join(&file.path);
-        if let Some(parent) = target.parent() {
-            create_dirs(dest, parent, dmode, &mut made)?;
+        if let Some((parent, _)) = file.path.rsplit_once('/') {
+            create_dirs(&to, parent, dmode, &mut made)?;
         }
-        let source = src.join(&file.path);
         if !copy_only && !marked {
             marked = true;
             // Without the marker the store could not tell that this
@@ -64,7 +69,7 @@ pub fn materialize(
             }
         }
         if !copy_only && !OTHER_FILESYSTEM.load(Ordering::Relaxed) {
-            match hard_link(&source, &target) {
+            match hard_link(&from, &to, &file.path) {
                 Ok(()) => continue,
                 Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
                     OTHER_FILESYSTEM.store(true, Ordering::Relaxed);
@@ -80,21 +85,21 @@ pub fn materialize(
                     &link_policy::LINK_FAILED,
                     &format!(
                         "cannot hard-link {} from the store ({e}); copying the files that cannot be linked",
-                        target.display()
+                        dest.join(&file.path).display()
                     ),
                 ),
             }
         }
-        copy_file(&source, &target, file.mode, how == How::Clone)?;
+        copy_file(&from, &to, &file.path, file.mode, how == How::Clone)?;
     }
     Ok(())
 }
 
-fn hard_link(source: &Path, target: &Path) -> io::Result<()> {
-    match fs::hard_link(source, target) {
+fn hard_link(from: &Dir, to: &Dir, rel: &str) -> io::Result<()> {
+    match to.link_from(from, rel) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            fs::remove_file(target)?;
-            fs::hard_link(source, target)
+            to.unlink(rel)?;
+            to.link_from(from, rel)
         }
         other => other,
     }
@@ -105,25 +110,27 @@ fn hard_link(source: &Path, target: &Path) -> io::Result<()> {
 /// containerd image store leaves files that match the layer below out of a
 /// new layer, and a fresh time would make every copied file differ. The
 /// source is only read.
-fn copy_file(source: &Path, target: &Path, mode: u32, clone: bool) -> io::Result<()> {
-    if fs::symlink_metadata(target).is_ok() {
-        fs::remove_file(target)?;
-    }
-    let mut from = fs::File::open(source)?;
-    let modified = from.metadata()?.modified()?;
-    let mut to = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(target)?;
-    if !(clone && try_clone(&from, &to)) {
+fn copy_file(from: &Dir, to: &Dir, rel: &str, mode: u32, clone: bool) -> io::Result<()> {
+    let mut source = from.open_read(rel)?;
+    let modified = source.metadata()?.modified()?;
+    let mut target = match to.create_new(rel, mode) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            to.unlink(rel)?;
+            to.create_new(rel, mode)?
+        }
+        other => other?,
+    };
+    if !(clone && try_clone(&source, &target)) {
         // Between files this is copy_file_range on Linux, which shares
         // extents where the filesystem can (XFS, btrfs).
-        io::copy(&mut from, &mut to)?;
+        io::copy(&mut source, &mut target)?;
     }
-    // The umask applied at create time; npm's mode is the one wanted.
-    to.set_permissions(fs::Permissions::from_mode(mode))?;
-    to.set_times(fs::FileTimes::new().set_modified(modified))
+    // The kernel took the process umask off `mode` at create time; only a
+    // mode with some of those bits needs setting again.
+    if mode & crate::install::current_umask() != 0 {
+        target.set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    target.set_times(fs::FileTimes::new().set_modified(modified))
 }
 
 #[cfg(target_os = "linux")]
@@ -152,37 +159,54 @@ fn try_clone(_: &fs::File, _: &fs::File) -> bool {
     false
 }
 
+/// mkdir with npm's directory mode. npm never chmods the folders it
+/// creates (arborist's mkdir, and node-tar with pacote's `noChmod`): the
+/// mode is mkdir's 0o777 less the process umask. `mode` is that already
+/// unless the store was unpacked under another umask.
 fn create_dir(dir: &Path, mode: u32) -> io::Result<()> {
     match fs::create_dir(dir) {
-        Ok(()) => fs::set_permissions(dir, fs::Permissions::from_mode(mode)),
+        Ok(()) if needs_chmod(mode) => fs::set_permissions(dir, fs::Permissions::from_mode(mode)),
+        Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(e),
     }
 }
 
-fn create_dirs(root: &Path, dir: &Path, mode: u32, made: &mut HashSet<PathBuf>) -> io::Result<()> {
-    if made.contains(dir) {
+fn needs_chmod(dir_mode: u32) -> bool {
+    dir_mode != 0o777 & !crate::install::current_umask()
+}
+
+/// Creates `rel` and its missing parents inside the package folder `to`.
+fn create_dirs<'a>(to: &Dir, rel: &'a str, mode: u32, made: &mut HashSet<&'a str>) -> io::Result<()> {
+    if made.contains(rel) {
         return Ok(());
     }
-    if let Some(parent) = dir.parent()
-        && parent.starts_with(root)
-    {
-        create_dirs(root, parent, mode, made)?;
+    if let Some((parent, _)) = rel.rsplit_once('/') {
+        create_dirs(to, parent, mode, made)?;
     }
-    create_dir(dir, mode)?;
-    made.insert(dir.to_path_buf());
+    match to.mkdir(rel) {
+        Ok(()) if needs_chmod(mode) => to.chmod(rel, mode)?,
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    made.insert(rel);
     Ok(())
 }
 
 /// Creates `dir` and missing parents with npm's directory mode.
+/// The folder is made first and its parents only if that fails, so an
+/// existing parent costs no lookup.
 pub fn mkdirp(dir: &Path, umask: u32) -> io::Result<()> {
-    if dir.is_dir() {
-        return Ok(());
+    match create_dir(dir, dir_mode(umask)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent() {
+                mkdirp(parent, umask)?;
+            }
+            create_dir(dir, dir_mode(umask))
+        }
+        other => other,
     }
-    if let Some(parent) = dir.parent() {
-        mkdirp(parent, umask)?;
-    }
-    create_dir(dir, dir_mode(umask))
 }
 
 /// Gives `path` its own inode so changing it cannot change the store.
@@ -224,6 +248,7 @@ fn clone_tree(src: &Path, dest: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
 
     fn store_entry(name: &str) -> (PathBuf, Vec<ExtractedFile>) {
@@ -239,17 +264,18 @@ mod tests {
             file.set_times(fs::FileTimes::new().set_modified(old)).unwrap();
             fs::set_permissions(src.join(f), fs::Permissions::from_mode(mode)).unwrap();
         }
-        let files = vec![
-            ExtractedFile {
-                path: "package.json".into(),
-                mode: 0o644,
-            },
-            ExtractedFile {
-                path: "lib/cli.js".into(),
-                mode: 0o755,
-            },
-        ];
+        let files = vec![file("package.json", 0o644), file("lib/cli.js", 0o755)];
         (root, files)
+    }
+
+    /// Linking reads only the path and mode of a store file.
+    fn file(path: &str, mode: u32) -> ExtractedFile {
+        ExtractedFile {
+            path: path.into(),
+            mode,
+            size: 0,
+            mtime: (0, 0),
+        }
     }
 
     fn meta(p: &Path) -> (u64, u32, i64, u64) {
@@ -317,5 +343,41 @@ mod tests {
         .unwrap();
         assert_eq!(meta(&unmarked.join("lib/cli.js")).0, 1);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    // npm creates package folders with mkdir(0o777) and never chmods them,
+    // so a folder made inside a setgid folder keeps the setgid bit (Linux
+    // passes it down) and gets the umask's mode, in every link mode.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn folders_get_the_umask_mode_without_a_chmod_and_existing_files_are_replaced() {
+        let umask = crate::install::current_umask();
+        for how in [How::Hardlink, How::Copy, How::Clone] {
+            let (root, mut files) = store_entry(&format!("dirs-{how:?}"));
+            let src = root.join("store/package");
+            fs::create_dir_all(src.join("lib/deep/er")).unwrap();
+            fs::write(src.join("lib/deep/er/x.js"), "x").unwrap();
+            fs::set_permissions(src.join("lib/deep/er/x.js"), fs::Permissions::from_mode(0o644)).unwrap();
+            files.push(file("lib/deep/er/x.js", 0o644));
+            let nm = root.join("app/node_modules");
+            fs::create_dir_all(&nm).unwrap();
+            fs::set_permissions(&nm, fs::Permissions::from_mode(0o2755)).unwrap();
+            let dest = nm.join("x");
+            // A file already at a target is replaced, not written through.
+            fs::create_dir_all(dest.join("lib")).unwrap();
+            fs::write(dest.join("lib/cli.js"), "old").unwrap();
+            materialize(&src, &files, &dest, umask, false, how, &|| Ok(())).unwrap();
+            for d in ["lib/deep", "lib/deep/er"] {
+                assert_eq!(meta(&dest.join(d)).1, dir_mode(umask) | 0o2000, "{how:?} {d}");
+            }
+            assert_eq!(fs::read(dest.join("lib/cli.js")).unwrap(), b"#!/usr/bin/env node\n");
+            assert_eq!(fs::read(dest.join("lib/deep/er/x.js")).unwrap(), b"x");
+            for f in &files {
+                assert_eq!(meta(&dest.join(&f.path)).1, f.mode, "{how:?} {}", f.path);
+            }
+            let linked = meta(&dest.join("lib/deep/er/x.js")).0 == 2;
+            assert_eq!(linked, how == How::Hardlink, "{how:?}");
+            fs::remove_dir_all(&root).unwrap();
+        }
     }
 }

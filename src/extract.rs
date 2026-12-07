@@ -12,16 +12,20 @@
 //!   as node-tar does.
 
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtractedFile {
     /// Path relative to the package folder, `/`-separated.
     pub path: String,
     pub mode: u32,
+    /// Size and modification time (seconds, nanoseconds) as written, which
+    /// the store index records to tell later whether the file changed.
+    pub size: u64,
+    pub mtime: (i64, i64),
 }
 
 const MAX_FILE: u64 = 1 << 30;
@@ -204,9 +208,11 @@ impl<R: io::BufRead> Read for Gunzip<R> {
 
 fn extract_archive<R: Read>(archive: &mut tar::Archive<R>, dest: &Path, umask: u32) -> io::Result<Vec<ExtractedFile>> {
     archive.set_ignore_zeros(false);
+    let dir = crate::dirfd::Dir::open(dest)?;
     let mut seen_npmignore: HashSet<String> = HashSet::new();
-    let mut made_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut made_dirs: HashSet<String> = HashSet::new();
     let mut files: Vec<ExtractedFile> = Vec::new();
+    let mut buf: Vec<u8> = Vec::new();
     let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let dmode = dir_mode(umask);
     let mut total: u64 = 0;
@@ -235,9 +241,8 @@ fn extract_archive<R: Read>(archive: &mut tar::Archive<R>, dest: &Path, umask: u
         };
         let tar_mode = entry.header().mode().unwrap_or(0o644);
         let mode = file_mode(tar_mode, umask);
-        let target = dest.join(&rel);
-        if let Some(parent) = target.parent() {
-            ensure_dirs(dest, parent, dmode, &mut made_dirs)?;
+        if let Some((parent, _)) = rel.rsplit_once('/') {
+            ensure_dirs(&dir, parent, dmode, &mut made_dirs)?;
         }
         // Unpacked bytes are not trusted until the hash is checked, so their
         // size is bounded: 1 GiB per file, 4 GiB per package.
@@ -246,79 +251,127 @@ fn extract_archive<R: Read>(archive: &mut tar::Archive<R>, dest: &Path, umask: u
         if size > MAX_FILE || total > MAX_PACKAGE {
             return Err(io::Error::other("package is too large to unpack"));
         }
-        write_file(&target, &mut (&mut entry).take(MAX_FILE), mode)?;
+        let (size, mtime) = write_file(&dir, dest, &rel, &mut (&mut entry).take(MAX_FILE), size, mode, &mut buf)?;
         match index.get(&rel) {
             // A later duplicate replaces the content; node-tar keeps the
             // first file's mode because it does not chmod (noChmod).
-            Some(_) => {}
+            Some(&at) => (files[at].size, files[at].mtime) = (size, mtime),
             None => {
                 index.insert(rel.clone(), files.len());
-                files.push(ExtractedFile { path: rel, mode });
+                files.push(ExtractedFile {
+                    path: rel,
+                    mode,
+                    size,
+                    mtime,
+                });
             }
         }
     }
     Ok(files)
 }
 
-fn ensure_dirs(root: &Path, dir: &Path, mode: u32, made: &mut HashSet<PathBuf>) -> io::Result<()> {
-    if dir == root || made.contains(dir) {
+/// Creates `rel` and its missing parents inside the package folder. Each
+/// folder is made with one mkdir; only one that exists already is looked
+/// at.
+fn ensure_dirs(dir: &crate::dirfd::Dir, rel: &str, mode: u32, made: &mut HashSet<String>) -> io::Result<()> {
+    if made.contains(rel) {
         return Ok(());
     }
-    if let Some(parent) = dir.parent()
-        && parent.starts_with(root)
-    {
-        ensure_dirs(root, parent, mode, made)?;
+    if let Some((parent, _)) = rel.rsplit_once('/') {
+        ensure_dirs(dir, parent, mode, made)?;
     }
-    match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => {
-            // A file entry earlier in the archive sits where a folder is
-            // needed now; node-tar replaces it.
-            fs::remove_file(dir)?;
-            create_dir(dir, mode)?;
+    match dir.mkdir(rel) {
+        Ok(()) => chmod_new_dir(dir, rel, mode)?,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if !dir.stat(rel)?.is_dir() {
+                // A file entry earlier in the archive sits where a folder is
+                // needed now; node-tar replaces it.
+                dir.unlink(rel)?;
+                dir.mkdir(rel)?;
+                chmod_new_dir(dir, rel, mode)?;
+            }
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => create_dir(dir, mode)?,
         Err(e) => return Err(e),
     }
-    made.insert(dir.to_path_buf());
+    made.insert(rel.to_string());
     Ok(())
 }
 
-/// mkdir with npm's directory mode; a chmod is only needed when the
-/// process umask would not produce that mode by itself.
-fn create_dir(dir: &Path, mode: u32) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new().mode(0o777).create(dir)?;
+/// npm's directory mode is mkdir's 0o777 less the umask; a chmod is only
+/// needed when the process umask would not produce it by itself.
+fn chmod_new_dir(dir: &crate::dirfd::Dir, rel: &str, mode: u32) -> io::Result<()> {
     if mode != 0o777 & !crate::install::current_umask() {
-        fs::set_permissions(dir, fs::Permissions::from_mode(mode))?;
+        dir.chmod(rel, mode)?;
     }
     Ok(())
 }
 
-fn write_file(path: &Path, contents: &mut dyn Read, mode: u32) -> io::Result<()> {
-    let existing = fs::symlink_metadata(path).ok();
-    if let Some(meta) = &existing
-        && meta.is_dir()
-    {
-        fs::remove_dir_all(path)?;
-    }
-    let mut file: File = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
-        .open(path)?;
-    io::copy(contents, &mut file)?;
+/// Writes one file and returns its size and modification time as written,
+/// read from the open file. The file is created exclusively, so nothing is
+/// looked up first; only a path that exists (a duplicate entry, or a
+/// folder from an earlier entry) needs more.
+fn write_file(
+    dir: &crate::dirfd::Dir,
+    dest: &Path,
+    rel: &str,
+    contents: &mut dyn Read,
+    size: u64,
+    mode: u32,
+    buf: &mut Vec<u8>,
+) -> io::Result<(u64, (i64, i64))> {
+    let mut file = match dir.create_new(rel, mode) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if dir.stat(rel)?.is_dir() {
+                fs::remove_dir_all(dest.join(rel))?;
+            }
+            // A file that existed keeps its first mode (node-tar's noChmod).
+            dir.create_or_truncate(rel, mode)?
+        }
+        Err(e) => return Err(e),
+    };
     // The kernel applies the process umask to `mode`, which already
-    // includes it, so no chmod is needed. A file that existed keeps its
-    // first mode (node-tar's noChmod).
-    Ok(())
+    // includes it, so no chmod is needed.
+    copy_in_pieces(contents, &mut file, size, buf)?;
+    // Nothing writes the file after this, so this is the time a later
+    // check of the store entry will see.
+    let meta = file.metadata()?;
+    Ok((meta.len(), (meta.mtime(), meta.mtime_nsec())))
+}
+
+/// Copies `from` to `to` in writes of up to 1 MiB, so most files take one
+/// `write` (io::copy writes every 8 KiB). `buf` is reused between files.
+fn copy_in_pieces(from: &mut dyn Read, to: &mut File, size: u64, buf: &mut Vec<u8>) -> io::Result<()> {
+    const PIECE: u64 = 1 << 20;
+    let want = size.clamp(1, PIECE) as usize;
+    if buf.len() < want {
+        buf.resize(want, 0);
+    }
+    loop {
+        let mut filled = 0;
+        while filled < want {
+            match from.read(&mut buf[filled..want]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if filled == 0 {
+            return Ok(());
+        }
+        io::Write::write_all(to, &buf[..filled])?;
+        if filled < want {
+            return Ok(());
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn modes() {
@@ -340,6 +393,63 @@ mod tests {
         assert_eq!(strip_path("package/../x"), None);
         assert_eq!(strip_path("/package/x").as_deref(), Some("x"));
         assert_eq!(strip_path("package/./a//b").as_deref(), Some("a/b"));
+    }
+
+    /// The size and time recorded for each file are what `lstat` reports
+    /// afterwards, so the store index is the same as one built by a pass of
+    /// `lstat` calls.
+    fn assert_recorded(dir: &Path, files: &[ExtractedFile]) {
+        for f in files {
+            let m = fs::symlink_metadata(dir.join(&f.path)).unwrap();
+            assert!(m.is_file(), "{}", f.path);
+            assert_eq!((f.size, f.mtime), (m.len(), (m.mtime(), m.mtime_nsec())), "{}", f.path);
+            assert_eq!(f.mode, m.mode() & 0o7777, "{}", f.path);
+        }
+    }
+
+    #[test]
+    fn writes_large_empty_and_duplicate_files_and_records_what_was_written() {
+        let dir = std::env::temp_dir().join(format!("kite-extract-dup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let big: Vec<u8> = (0..(5 << 19) + 7).map(|i: u32| (i % 251) as u8).collect();
+        let data = tgz(&[
+            ("package/a/b/c/big.bin", 0o644, &big),
+            ("package/empty", 0o644, b""),
+            ("package/dup.js", 0o755, b"first, and longer"),
+            ("package/dup.js", 0o644, b"second"),
+        ]);
+        let files = extract_tgz(&data, &dir, 0o022).unwrap();
+        let paths: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["a/b/c/big.bin", "empty", "dup.js"]);
+        assert_eq!(fs::read(dir.join("a/b/c/big.bin")).unwrap(), big);
+        assert_eq!(fs::read(dir.join("empty")).unwrap(), b"");
+        // The later entry's content, the first entry's mode (noChmod).
+        assert_eq!(fs::read(dir.join("dup.js")).unwrap(), b"second");
+        assert_eq!(files[2].mode, 0o755);
+        assert_recorded(&dir, &files);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_replaces_a_file_and_a_file_replaces_a_folder() {
+        let dir = std::env::temp_dir().join(format!("kite-extract-clash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let data = tgz(&[
+            ("package/x", 0o644, b"file"),
+            ("package/x/y.js", 0o644, b"y"),
+            ("package/d/e/f.js", 0o644, b"f"),
+            ("package/d", 0o644, b"now a file"),
+        ]);
+        extract_tgz(&data, &dir, 0o022).unwrap();
+        assert_eq!(fs::read(dir.join("x/y.js")).unwrap(), b"y");
+        assert_eq!(fs::read(dir.join("d")).unwrap(), b"now a file");
+        assert_eq!(
+            fs::metadata(dir.join("x")).unwrap().permissions().mode() & 0o777,
+            dir_mode(crate::install::current_umask())
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     fn tgz(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
