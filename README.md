@@ -294,6 +294,10 @@ guessing:
 - Native builds use the node-gyp bundled with the npm next to `node`, as npm does, or else a
   node-gyp on `PATH`. With neither, a package with a `binding.gyp` fails with a message
   saying so.
+- `kite run` reads npm's configuration like npm: `ignore-scripts` skips the pre and post
+  scripts but still runs the one named, and `if-present`, `loglevel=silent` and
+  `script-shell` work as in npm (`script-shell` also applies to install scripts). Settings
+  that would make npm run something else, such as `workspaces`, are refused.
 
 ## License
 

@@ -28,11 +28,25 @@ pub struct NpmEnv {
     /// npm's `node-gyp-bin` folder, put on `PATH` after the `node_modules/.bin`
     /// folders.
     pub node_gyp_bin: Option<PathBuf>,
+    /// The `script-shell` setting: the shell scripts run in instead of `sh`.
+    pub script_shell: Option<String>,
+}
+
+/// What `npm run` takes from the configuration (run-script.js params and
+/// lib/npm.js).
+#[derive(Debug, PartialEq)]
+pub struct RunConfig {
+    /// Skip the pre and post scripts; the named script still runs.
+    pub ignore_scripts: bool,
+    pub if_present: bool,
+    /// `loglevel=silent`: no banners and no listing.
+    pub silent: bool,
 }
 
 type Input = (PathBuf, Layers, Vec<(&'static str, String)>);
 
 static INPUT: OnceLock<Input> = OnceLock::new();
+static SETTINGS: OnceLock<Settings> = OnceLock::new();
 static ENV: OnceLock<NpmEnv> = OnceLock::new();
 
 /// Gives this process's scripts the environment for these settings, with
@@ -43,15 +57,24 @@ pub fn init(local_prefix: &Path, layers: &Layers, cli: &[(&'static str, String)]
     let _ = INPUT.set((local_prefix.to_path_buf(), layers.clone(), cli.to_vec()));
 }
 
+fn settings() -> &'static Settings {
+    SETTINGS.get_or_init(|| match INPUT.get() {
+        Some((_, layers, cli)) => Settings::new(layers, cli),
+        None => Settings::new(&Layers::default(), &[]),
+    })
+}
+
 /// The environment for the settings given to `init`, or for none.
 pub fn get() -> &'static NpmEnv {
     ENV.get_or_init(|| match INPUT.get() {
-        Some((prefix, layers, cli)) => Settings::new(layers, cli).npm_env(prefix),
-        None => {
-            let cwd = std::env::current_dir().unwrap_or_default();
-            Settings::new(&Layers::default(), &[]).npm_env(&cwd)
-        }
+        Some((prefix, _, _)) => settings().npm_env(prefix),
+        None => settings().npm_env(&std::env::current_dir().unwrap_or_default()),
     })
+}
+
+/// `npm run`'s settings, given to `init`; `listing` when no script is named.
+pub fn run_config(listing: bool) -> Result<RunConfig, String> {
+    settings().run_config(listing)
 }
 
 /// A value as npm holds it after @npmcli/config's parse-field.js.
@@ -719,6 +742,44 @@ impl Settings {
         text.trim().to_string()
     }
 
+    /// `npm run`'s settings, or the settings that would make it do what
+    /// kite does not.
+    fn run_config(&self, listing: bool) -> Result<RunConfig, String> {
+        let mut refused = Vec::new();
+        let mut refuse = |key: &str, why: &str| {
+            let value = self.get(key).env_val().unwrap_or_default().replace("\n\n", ",");
+            refused.push(format!("{key}={value} ({why})"));
+        };
+        // lib/npm.js runs the command in each workspace instead.
+        if self.get("workspaces").truthy() {
+            refuse("workspaces", "kite has no workspaces");
+        }
+        if matches!(self.get("workspace"), Js::List(w) if !w.is_empty()) {
+            refuse("workspace", "kite has no workspaces");
+        }
+        if self.get("usage").truthy() {
+            refuse("usage", "npm would print its usage instead");
+        }
+        if listing {
+            for key in ["json", "parseable"] {
+                if self.get(key).truthy() {
+                    refuse(key, "npm would list the scripts in another format");
+                }
+            }
+        }
+        if !refused.is_empty() {
+            return Err(format!(
+                "these npm settings would change what `npm run` does, and kite does not support them yet:\n  {}",
+                refused.join("\n  ")
+            ));
+        }
+        Ok(RunConfig {
+            ignore_scripts: self.get("ignore-scripts").truthy(),
+            if_present: self.get("if-present").truthy(),
+            silent: self.get("loglevel") == Js::Str("silent".into()),
+        })
+    }
+
     /// Everything npm adds to a script's environment, for a project whose
     /// root (npm's local prefix) is `local_prefix`.
     fn npm_env(&self, local_prefix: &Path) -> NpmEnv {
@@ -781,9 +842,14 @@ impl Settings {
             .as_ref()
             .map(|root| root.join("node_modules/@npmcli/run-script/lib/node-gyp-bin"))
             .filter(|dir| dir.join("node-gyp").is_file());
+        let script_shell = match self.get("script-shell") {
+            Js::Str(shell) if !shell.is_empty() => Some(shell),
+            _ => None,
+        };
         NpmEnv {
             vars: vars.into_iter().collect(),
             node_gyp_bin,
+            script_shell,
         }
     }
 }
@@ -834,6 +900,47 @@ mod tests {
 
     fn env_of(s: &Settings) -> BTreeMap<String, String> {
         s.npm_env(Path::new("/work/app")).vars.into_iter().collect()
+    }
+
+    #[test]
+    fn run_takes_its_settings_from_npm_config() {
+        let s = settings(
+            &[("ignore-scripts", "true"), ("loglevel", "silent")],
+            &[("if-present", "")],
+            &[],
+            &[],
+        );
+        let expected = RunConfig {
+            ignore_scripts: true,
+            if_present: true,
+            silent: true,
+        };
+        assert_eq!(s.run_config(false), Ok(expected));
+        let s = settings(&[("loglevel", "silent")], &[], &[("loglevel", "warn")], &[]);
+        assert!(!s.run_config(false).unwrap().silent);
+        assert!(!settings(&[], &[], &[], &[]).run_config(true).unwrap().ignore_scripts);
+
+        let s = settings(&[("script-shell", "bash")], &[], &[], &[]);
+        assert_eq!(s.npm_env(Path::new("/work/app")).script_shell.as_deref(), Some("bash"));
+        assert_eq!(settings(&[], &[], &[], &[]).npm_env(Path::new("/w")).script_shell, None);
+
+        // What would make npm run something else, or elsewhere.
+        let e = settings(&[], &[("workspaces", "true")], &[], &[])
+            .run_config(false)
+            .unwrap_err();
+        assert!(e.contains("workspaces=true"), "{e}");
+        let e = settings(&[("workspace", "a\n\nb")], &[], &[], &[])
+            .run_config(false)
+            .unwrap_err();
+        assert!(e.contains("workspace=a,b"), "{e}");
+        assert!(
+            settings(&[("workspaces", "false")], &[], &[], &[])
+                .run_config(false)
+                .is_ok()
+        );
+        let json = settings(&[("json", "true")], &[], &[], &[]);
+        assert!(json.run_config(false).is_ok());
+        assert!(json.run_config(true).unwrap_err().contains("json=true"));
     }
 
     #[test]

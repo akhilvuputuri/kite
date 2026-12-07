@@ -123,10 +123,25 @@ pub struct ScriptEnv {
     pub path: OsString,
 }
 
-/// The shell scripts run in: `sh`, looked up on the script's PATH as
-/// promise-spawn does.
-pub fn shell(path: &OsString) -> PathBuf {
-    which("sh", path).unwrap_or_else(|| PathBuf::from("/bin/sh"))
+/// The shell scripts run in, from `cwd` with `path` as their PATH.
+pub fn shell(path: &OsString, cwd: &Path) -> PathBuf {
+    shell_for(crate::npmenv::get().script_shell.as_deref(), path, cwd)
+}
+
+/// The `script-shell` setting, else `sh`, found as Node's spawn finds a
+/// command (promise-spawn): on the child's PATH, or from its folder when
+/// the name holds a slash.
+fn shell_for(setting: Option<&str>, path: &OsString, cwd: &Path) -> PathBuf {
+    let name = setting.unwrap_or("sh");
+    if name.contains('/') {
+        return cwd.join(name);
+    }
+    match which(name, path) {
+        Some(found) => found,
+        None if name == "sh" => PathBuf::from("/bin/sh"),
+        // Spawning it reports that it was not found.
+        None => PathBuf::from(name),
+    }
 }
 
 pub fn script_env(project: &Path, pkg: &Map<String, Value>, event: &str, script: &str, command: &str) -> ScriptEnv {
@@ -232,7 +247,9 @@ pub fn run_script(opts: &RunOptions) -> Result<u8, String> {
         })
         .unwrap_or_default();
     let Some(event) = &opts.script else {
-        list_scripts(&pkg);
+        if !opts.silent {
+            list_scripts(&pkg);
+        }
         return Ok(0);
     };
     let main = match scripts.get(event) {
@@ -306,7 +323,7 @@ fn run_one(
         full.push_str(&escape_sh(a));
     }
     let env = script_env(root, pkg, event, script, command);
-    let mut cmd = Command::new(shell(&env.path));
+    let mut cmd = Command::new(shell(&env.path, root));
     cmd.arg("-c").arg(&full).current_dir(root).env("PATH", &env.path);
     for (k, v) in &env.vars {
         cmd.env(k, v);
@@ -369,6 +386,24 @@ pub fn exec_bin(cwd: &Path, bin: &str, args: &[String]) -> Result<u8, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_script_shell_as_node_spawns_it() {
+        let dir = std::env::temp_dir().join(format!("kite-shell-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("fish"), "").unwrap();
+        let path = std::env::join_paths([dir.join("none"), dir.clone()]).unwrap();
+        let cwd = Path::new("/work/app");
+        assert_eq!(shell_for(Some("fish"), &path, cwd), dir.join("fish"));
+        assert_eq!(shell_for(Some("/bin/bash"), &path, cwd), PathBuf::from("/bin/bash"));
+        assert_eq!(
+            shell_for(Some("tools/sh"), &path, cwd),
+            PathBuf::from("/work/app/tools/sh")
+        );
+        assert_eq!(shell_for(Some("zsh"), &path, cwd), PathBuf::from("zsh"));
+        assert_eq!(shell_for(None, &path, cwd), PathBuf::from("/bin/sh"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn escapes_like_promise_spawn() {

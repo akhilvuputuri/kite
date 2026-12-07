@@ -352,7 +352,8 @@ impl Config {
                 "save-prefix" if value == "^" => {}
                 "registry" if value.trim_end_matches('/') == "https://registry.npmjs.org" => {}
                 "install-strategy" if value == "hoisted" => {}
-                "script-shell" if value == "sh" || value == "/bin/sh" => {}
+                // Scripts run in it (npmenv, run::shell).
+                "script-shell" => {}
                 // npm passes its own bundled node-gyp to scripts it runs.
                 "node-gyp" if bundled_node_gyp().is_some_and(|p| p == std::path::Path::new(value)) => {}
                 "legacy-peer-deps" | "strict-peer-deps" | "force" | "prefer-dedupe" if !parse_bool(key, value)? => {}
@@ -429,6 +430,20 @@ mod tests {
         assert_eq!(env_replace("\\\\\\${CERTS}", &env), "\\${CERTS}");
         assert_eq!(env_replace("${}${C${CERTS}", &env), "${}${C/etc/certs");
         assert_eq!(env_replace("plain $ { }", &env), "plain $ { }");
+    }
+
+    #[test]
+    fn accepts_a_script_shell() {
+        let dir = std::env::temp_dir().join(format!("kite-config-shell-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".npmrc"), "script-shell=/bin/bash\n").unwrap();
+        let loaded = Config::load(&dir, &Cli::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let c = loaded.unwrap();
+        assert_eq!(
+            c.layers.files.get("script-shell").map(String::as_str),
+            Some("/bin/bash")
+        );
     }
 
     #[test]

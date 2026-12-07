@@ -117,7 +117,7 @@ fn describe(status: &std::process::ExitStatus) -> String {
 
 fn base_command(cwd: &Path, package: &Map<String, Value>, event: &str, script: &str, ctx: &Context) -> Command {
     let env = run::script_env(cwd, package, event, script, ctx.command);
-    let mut cmd = Command::new(run::shell(&env.path));
+    let mut cmd = Command::new(run::shell(&env.path, cwd));
     cmd.arg("-c").arg(script).current_dir(cwd).env("PATH", &env.path);
     for (k, v) in &env.vars {
         cmd.env(k, v);

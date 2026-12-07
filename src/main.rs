@@ -350,16 +350,21 @@ fn real_main() -> Result<u8, String> {
             } else {
                 run::find_package_root(&start).ok_or("no package.json found in this folder or above")?
             };
-            let flags = [("loglevel", silent), ("ignore-scripts", ignore_scripts)];
+            let flags = [
+                ("loglevel", silent),
+                ("ignore-scripts", ignore_scripts),
+                ("if-present", if_present),
+            ];
             let settings = cli_settings(&g, &config::Cli::default(), &flags);
             npmenv::init(&root, &read_layers(&root)?, &settings);
+            let rc = npmenv::run_config(script.is_none())?;
             run::run_script(&run::RunOptions {
                 root,
                 script,
                 args: rest,
-                silent,
-                if_present,
-                ignore_scripts,
+                silent: rc.silent,
+                if_present: rc.if_present,
+                ignore_scripts: rc.ignore_scripts,
                 command: match command.as_str() {
                     "test" | "t" | "tst" => "test",
                     "start" => "start",
