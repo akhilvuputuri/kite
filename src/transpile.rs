@@ -9,13 +9,15 @@
 use std::path::Path;
 
 use base64::Engine as _;
-use oxc::allocator::Allocator;
+use oxc::allocator::{Allocator, TakeIn, Vec as ArenaVec};
 use oxc::ast::ast::{
-    AccessorProperty, Decorator, ExportAllDeclaration, ExportDefaultDeclarationKind, ExportFromDeclaration, Expression,
-    ImportDeclaration, ImportExpression, ImportMeta, ModuleExportName, Program, Statement, TSEnumDeclaration,
-    TSExportAssignment, TSExternalModuleDeclaration, TSGlobalDeclaration, TSImportEqualsDeclaration, TSImportType,
-    TSNamespaceDeclaration, VariableDeclaration, VariableDeclarationKind,
+    AccessorProperty, BindingIdentifier, Decorator, ExportAllDeclaration, ExportDefaultDeclarationKind,
+    ExportFromDeclaration, ExportSpecifier, Expression, IdentifierReference, ImportDeclaration,
+    ImportDeclarationSpecifier, ImportExpression, ImportMeta, ImportOrExportKind, ImportPhase, ModuleExportName,
+    Program, Statement, TSEnumDeclaration, TSExportAssignment, TSExternalModuleDeclaration, TSGlobalDeclaration,
+    TSImportEqualsDeclaration, TSImportType, TSNamespaceDeclaration, VariableDeclaration, VariableDeclarationKind,
 };
+use oxc::ast::builder::AstBuilder;
 use oxc::ast_visit::{Visit, walk};
 use oxc::codegen::{Codegen, CodegenOptions, CommentOptions, IndentChar};
 use oxc::parser::Parser;
@@ -54,6 +56,9 @@ pub struct Options {
     pub source_maps: SourceMaps,
     /// `inlineSources`: the map carries the TypeScript source.
     pub inline_sources: bool,
+    /// `module` is unset, `es2015` or `es6` as written in the config. tsc then rewrites
+    /// `export * as ns from "x"`, which ES2015 lacks, into an import and an export.
+    pub es2015_modules: bool,
 }
 
 /// One compiled file, before it knows where it will be written.
@@ -207,6 +212,10 @@ impl<'a> Visit<'a> for Scan {
     }
 
     fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
+        if it.phase == Some(ImportPhase::Source) {
+            // tsc 5.9, 6.0 and 7.0 cannot parse it (TS1005) and write something else.
+            self.refuse(it.span, "an `import source` declaration");
+        }
         self.names(it.span, it.source.value.as_str(), !it.import_kind.is_type());
         walk::walk_import_declaration(self, it);
     }
@@ -324,6 +333,102 @@ fn exported_declared_value(program: &Program, scoping: &Scoping) -> Option<Span>
     None
 }
 
+/// Whether `word` occurs in `source` as a whole word, in code, a string or a comment.
+fn mentions(source: &str, word: &str) -> bool {
+    let is_part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    source.match_indices(word).any(|(at, _)| {
+        !source[..at].chars().next_back().is_some_and(is_part)
+            && !source[at + word.len()..].chars().next().is_some_and(is_part)
+    })
+}
+
+/// The `n`th temporary name tsc hands out in a file: `_a` to `_z` without `_i` and `_n`,
+/// which it keeps for loops, then `_0`, `_1`, ...
+fn temporary_name(n: usize) -> String {
+    let count = (0..).filter(|c| *c != 8 && *c != 13).nth(n).unwrap_or(0);
+    if count < 26 {
+        format!("_{}", char::from(b'a' + count as u8))
+    } else {
+        format!("_{}", count - 26)
+    }
+}
+
+/// tsc's ES2015 module transform: `export * as ns from "x"` becomes
+/// `import * as ns_1 from "x"; export { ns_1 as ns };`, `export * as default` ends in
+/// `export default default_1`, and a string name gets a temporary (`_a`). tsc takes the
+/// first name nothing in the file uses; when the file already mentions the name it would
+/// try first, the statement's span is returned and the file is refused rather than the
+/// rest of tsc's choice guessed.
+fn rewrite_export_star_as<'a>(allocator: &'a Allocator, program: &mut Program<'a>, source: &str) -> Result<(), Span> {
+    let rewritten = |statement: &Statement| matches!(statement, Statement::ExportAllDeclaration(export) if export.exported.is_some());
+    if !program.body.iter().any(rewritten) {
+        return Ok(());
+    }
+    let ast = AstBuilder::new(allocator);
+    let body = program.body.take_in(&allocator);
+    let mut out = ArenaVec::with_capacity_in(body.len() + 1, &allocator);
+    let mut temporaries = 0;
+    for statement in body {
+        let Statement::ExportAllDeclaration(mut export) = statement else {
+            out.push(statement);
+            continue;
+        };
+        let Some(exported) = export.exported.take() else {
+            out.push(Statement::ExportAllDeclaration(export));
+            continue;
+        };
+        let span = export.span;
+        let local = match &exported {
+            ModuleExportName::StringLiteral(_) => {
+                temporaries += 1;
+                temporary_name(temporaries - 1)
+            }
+            name => format!("{}_1", name.name()),
+        };
+        if mentions(source, &local) {
+            return Err(span);
+        }
+        let local: &'a str = allocator.alloc_str(&local);
+        let namespace = ImportDeclarationSpecifier::new_import_namespace_specifier(
+            span,
+            BindingIdentifier::new(span, local, &ast),
+            &ast,
+        );
+        out.push(Statement::new_import_declaration(
+            span,
+            Some(ArenaVec::from_iter_in([namespace], &allocator)),
+            export.source.take_in(&allocator),
+            None,
+            export.with_clause.take(),
+            ImportOrExportKind::Value,
+            &ast,
+        ));
+        if matches!(&exported, ModuleExportName::IdentifierName(name) if name.name == "default") {
+            out.push(Statement::new_export_default_declaration(
+                span,
+                ExportDefaultDeclarationKind::new_identifier(span, local, &ast),
+                &ast,
+            ));
+        } else {
+            let specifier = ExportSpecifier::new(
+                span,
+                ModuleExportName::IdentifierReference(IdentifierReference::new(span, local, &ast)),
+                exported,
+                ImportOrExportKind::Value,
+                &ast,
+            );
+            out.push(Statement::new_export_named_declaration(
+                span,
+                ArenaVec::from_iter_in([specifier], &allocator),
+                ImportOrExportKind::Value,
+                &ast,
+            ));
+        }
+    }
+    program.body = out;
+    Ok(())
+}
+
 /// The targets of the `/// <reference path="..." />` lines that open a file.
 fn reference_paths(source: &str) -> Vec<String> {
     let mut found = Vec::new();
@@ -434,6 +539,14 @@ pub fn transpile(path: &Path, source: &str, options: Options) -> Result<Output, 
     if let Some(error) = transformed.diagnostics.first() {
         return Err(format!("{shown}: {error}"));
     }
+    if options.es2015_modules
+        && let Err(span) = rewrite_export_star_as(&allocator, &mut program, source)
+    {
+        return Err(refusal(
+            span,
+            "an `export * as` that tsc rewrites at module ES2015 with a name this file already uses",
+        ));
+    }
     let still_module_syntax = program.body.iter().any(is_module_statement);
 
     let print = CodegenOptions {
@@ -515,6 +628,7 @@ mod tests {
         remove_comments: false,
         source_maps: SourceMaps::None,
         inline_sources: false,
+        es2015_modules: false,
     };
     const LOOSE: Options = Options {
         verbatim_module_syntax: false,
@@ -696,6 +810,47 @@ mod tests {
             out.contains("accessor x = 1;") && out.contains("using a = null;"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn export_star_as_is_rewritten_at_module_es2015() {
+        let es2015 = Options {
+            es2015_modules: true,
+            ..LOOSE
+        };
+        let source = "export * as ns from \"./a.js\";\nexport * as default from \"./b.js\";\n\
+            export * as \"s n\" from \"./c.js\" with { type: \"x\" };\nexport * from \"./d.js\";\nexport type * as t from \"./e.js\";\n";
+        assert_eq!(
+            compile(source, es2015).unwrap().code,
+            "import * as ns_1 from \"./a.js\";\nexport { ns_1 as ns };\nimport * as default_1 from \"./b.js\";\n\
+             export default default_1;\nimport * as _a from \"./c.js\" with { type: \"x\" };\nexport { _a as \"s n\" };\n\
+             export * from \"./d.js\";\n"
+        );
+        // Later module settings keep it as written.
+        assert!(compile(source, LOOSE).unwrap().code.starts_with("export * as ns from"));
+        // A name tsc would have to step past is refused, not guessed.
+        let error = compile("export * as ns from \"./a.js\";\nexport const ns_1 = 1;\n", es2015).unwrap_err();
+        assert!(
+            error.contains("export * as") && error.starts_with("src/a.ts:1: "),
+            "{error}"
+        );
+        assert!(compile("export * as ns from \"./a.js\";\nexport const xns_1 = 1;\n", es2015).is_ok());
+    }
+
+    #[test]
+    fn temporary_names_skip_the_ones_tsc_keeps_for_loops() {
+        let names: Vec<String> = (0..26).map(temporary_name).collect();
+        assert_eq!(names[..9], ["_a", "_b", "_c", "_d", "_e", "_f", "_g", "_h", "_j"]);
+        assert_eq!(names[11], "_m");
+        assert_eq!(names[12], "_o");
+        assert_eq!(names[23], "_z");
+        assert_eq!(names[24], "_0");
+    }
+
+    #[test]
+    fn import_source_is_refused() {
+        let error = compile("import source s from \"./a.js\";\nexport { s };\n", LOOSE).unwrap_err();
+        assert!(error.contains("import source"), "{error}");
     }
 
     #[test]

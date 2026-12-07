@@ -528,6 +528,8 @@ pub fn load_project(config: &Path, skip_declarations: bool) -> Result<Project, S
             remove_comments: flag("removeComments"),
             source_maps,
             inline_sources: flag("inlineSources"),
+            // tsc reads the option as written here, not the module kind it defaults to.
+            es2015_modules: ["es2015", "es6"].contains(&module.as_str()),
         },
         node_modules_format,
         auto_detection: detection == "auto",

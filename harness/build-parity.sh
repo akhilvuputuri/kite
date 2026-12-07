@@ -6,7 +6,9 @@
 #   harness/build-parity.sh <kite-binary> [fixture-dir...]
 #
 # Fixtures default to every folder in tests/fixtures/typescript. tsc is the pinned
-# version below, installed with npm into the work folder.
+# version below, installed with npm into the work folder. With no fixtures named, the
+# module x target matrix (harness/build-matrix.mjs) runs too; BUILD_MATRIX=0 skips it
+# and BUILD_MATRIX=1 runs it after named fixtures as well.
 set -euo pipefail
 
 TYPESCRIPT_VERSION=5.9.3
@@ -17,8 +19,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=${PARITY_WORK:-$(mktemp -d)}
 mkdir -p "$work"
 work=$(cd "$work" && pwd)
+matrix=${BUILD_MATRIX:-}
 if [ $# -eq 0 ]; then
   set -- "$here"/../tests/fixtures/typescript/*/
+  matrix=${matrix:-1}
 fi
 
 if [ "$(node -e 'try { console.log(require(process.argv[1]).version) } catch { console.log("") }' "$work/node_modules/typescript/package.json")" != "$TYPESCRIPT_VERSION" ]; then
@@ -82,4 +86,7 @@ for fixture in "$@"; do
   ' "$work/$name-tsc/dist" "$work/$name-kite/dist" || failed=1
   echo "$name: compared"
 done
+if [ "$matrix" = 1 ]; then
+  node "$here/build-matrix.mjs" "$kite" "$work/node_modules/.bin/tsc" "$work" "$work/matrix" || failed=1
+fi
 exit $failed

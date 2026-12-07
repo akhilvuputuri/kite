@@ -1,0 +1,12 @@
+{
+  // No "module": tsc then rewrites `export * as`, as it does at module ES2015.
+  "compilerOptions": {
+    "target": "ES2022",
+    "isolatedModules": true,
+    "strict": true,
+    "rootDir": "src",
+    "outDir": "dist",
+    "sourceMap": true
+  },
+  "include": ["src"]
+}
