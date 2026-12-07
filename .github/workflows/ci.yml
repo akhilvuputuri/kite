@@ -278,6 +278,12 @@ jobs:
           run env PREPARE='rm node_modules/left-pad' $I $F/link-to-registry "$BIN" deleted-link
           run env PREPARE='mkdir node_modules/zz && rmdir node_modules/zz' $I $F/link-to-registry "$BIN" stale-link
           run env PREPARE='mkdir -p node_modules/.cache/x && echo keep > node_modules/.cache/x/f' $I $F/pi "$BIN" keeps-cache left-pad
+          # npm removes every non-dot entry in node_modules the lockfile lacks, package.json
+          # or not (empty scopes stay); npm ci keeps those in a link target's node_modules.
+          STRAYS='mkdir -p node_modules/empty node_modules/no-manifest node_modules/@s/empty vendor/left-pad/node_modules/empty && touch node_modules/no-manifest/index.js node_modules/a-file node_modules/@s/a-file'
+          run env KITE_EXPECT=', 0 placed, 7 removed' PREPARE="$STRAYS" $I $F/link-to-registry "$BIN" stray-entries
+          run env PREPARE="$STRAYS" harness/parity.sh $F/link-to-registry "$BIN"
+          run env KITE_EXPECT=', 0 placed, 2 removed' PREPARE='mkdir -p node_modules/zod/node_modules/empty node_modules/@aws-sdk/empty' $I $F/chief "$BIN" stray-nested
           exit $failed
       - name: A repeated install is a fast no-op
         run: |

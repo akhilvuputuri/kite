@@ -402,7 +402,15 @@ fn scan_node_modules(dir: &Path, owner: &str, out: &mut HashMap<String, Actual>)
             );
             continue;
         }
-        let Ok(pkg) = read_manifest(&path) else { continue };
+        // loadActual makes a node of whatever is there, so a folder with no
+        // usable package.json, or a file, is extraneous and npm removes it.
+        let Ok(pkg) = read_manifest(&path) else {
+            out.insert(loc.clone(), Actual::default());
+            if meta.is_dir() {
+                scan_node_modules(dir, &loc, out);
+            }
+            continue;
+        };
         let pname = pkg.get("name").and_then(Value::as_str).map(str::to_string);
         out.insert(
             loc.clone(),
@@ -1190,8 +1198,61 @@ fn normalize_bin(pkg: &mut Map<String, Value>, folder_name: &str) {
 
 #[cfg(test)]
 mod incremental_tests {
-    use super::{in_node_modules, retry_not_empty};
+    use super::{in_node_modules, load_actual, retry_not_empty};
     use std::io;
+
+    #[test]
+    fn every_entry_npm_loads_from_node_modules_is_in_the_tree() {
+        let dir = std::env::temp_dir().join(format!("kite-strays-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pkg = |path: &str, json: &str| {
+            let at = dir.join(path);
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::write(at.join("package.json"), json).unwrap();
+        };
+        let folder = |path: &str| std::fs::create_dir_all(dir.join(path)).unwrap();
+        let file = |path: &str| std::fs::write(dir.join(path), "x").unwrap();
+        pkg("node_modules/a", r#"{"name":"a","version":"1.0.0"}"#);
+        folder("node_modules/a/node_modules/empty");
+        folder("node_modules/empty");
+        folder("node_modules/no-manifest");
+        file("node_modules/no-manifest/index.js");
+        pkg("node_modules/bad", "not json");
+        pkg(
+            "node_modules/only-nested/node_modules/x",
+            r#"{"name":"x","version":"1.0.0"}"#,
+        );
+        file("node_modules/a-file");
+        folder("node_modules/@empty-scope");
+        folder("node_modules/@s/empty");
+        file("node_modules/@s/a-file");
+        folder("node_modules/.cache/x");
+        file("node_modules/.package-lock.json");
+        let actual = load_actual(&dir, &[], None);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut locs: Vec<&str> = actual.keys().map(String::as_str).collect();
+        locs.sort();
+        // arborist loadActual makes a node of every entry but dot entries
+        // and scope folders, package.json or not, so npm install removes
+        // the ones the lockfile does not have.
+        assert_eq!(
+            locs,
+            [
+                "node_modules/@s/a-file",
+                "node_modules/@s/empty",
+                "node_modules/a",
+                "node_modules/a-file",
+                "node_modules/a/node_modules/empty",
+                "node_modules/bad",
+                "node_modules/empty",
+                "node_modules/no-manifest",
+                "node_modules/only-nested",
+                "node_modules/only-nested/node_modules/x",
+            ]
+        );
+        assert_eq!(actual["node_modules/a"].version.as_deref(), Some("1.0.0"));
+        assert_eq!(actual["node_modules/empty"].version, None);
+    }
 
     #[test]
     fn a_folder_refilled_during_removal_is_removed_again() {

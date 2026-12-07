@@ -4,6 +4,9 @@
 #
 #   harness/parity.sh <fixture-dir> <kite-binary> [ci flags...]
 #
+# PREPARE is a shell snippet run in each copy before the install (for
+# example, to leave stray folders in node_modules).
+#
 # The fixture holds package.json, package-lock.json and any linked local
 # packages. Snapshot roots: node_modules plus every <dir>/node_modules of a
 # local (non-node_modules) lockfile entry.
@@ -32,6 +35,7 @@ install() {
   local dest=$work/$name-$tool
   rm -rf "$dest"
   cp -R "$fixture" "$dest"
+  (cd "$dest" && eval "${PREPARE:-true}")
   local start end
   start=$(node -e 'console.log(Date.now())')
   local status=0
