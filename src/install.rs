@@ -928,182 +928,6 @@ pub fn reify(
     }
     mark("clear");
 
-    // `ci` just emptied the root node_modules, so nothing is at a package
-    // location directly inside it until this run places it there: no
-    // lookups, removals or bin unlinks are needed. Not where two locations
-    // differ only in case (one folder on a case-insensitive filesystem),
-    // not for links, and not for nested locations, which are inside a
-    // package folder this run just filled.
-    let fresh_tree = mode == Mode::Clean && {
-        let mut lower = HashSet::new();
-        plan.install
-            .iter()
-            .all(|&i| lower.insert(lock.entries[i].path.to_lowercase()))
-    };
-    let place = |i: usize, pkg: Option<&crate::store::StoredPackage>| -> Result<(), String> {
-        let e = &lock.entries[i];
-        let dest = dir.join(&e.path);
-        let fresh = fresh_tree && !e.link && depth(&e.path) == 1 && e.path.starts_with("node_modules/");
-        if let Some(parent) = dest.parent()
-            && !(fresh && parent == root_nm)
-        {
-            link::mkdirp(parent, umask).map_err(|err| format!("{}: {err}", parent.display()))?;
-        }
-        // A replaced package keeps its nested node_modules (unchanged
-        // children stay, as arborist moves retired unchanged nodes back).
-        // Only a real package folder qualifies: through a symlinked package
-        // the path would reach the link target's own node_modules.
-        let nested = dest.join("node_modules");
-        let is_real_dir = !fresh && fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir());
-        let mut kept = None;
-        let mut kept_in_place = false;
-        if !e.link && is_real_dir && fs::symlink_metadata(&nested).is_ok_and(|m| m.is_dir()) {
-            let aside = dest.with_file_name(format!(
-                ".{}.kite-nested-{}-{}",
-                dest.file_name().and_then(|n| n.to_str()).unwrap_or("pkg"),
-                std::process::id(),
-                ASIDE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ));
-            match fs::rename(&nested, &aside) {
-                Ok(()) => kept = Some(aside),
-                // overlayfs without redirect_dir (Docker's containerd image
-                // store) cannot move a folder from a lower image layer, so the
-                // children stay where they are and only the rest is replaced.
-                Err(err) if err.kind() == io::ErrorKind::CrossesDevices => kept_in_place = true,
-                Err(err) => return Err(format!("{}: {err}", nested.display())),
-            }
-        }
-        let replace = || -> Result<(), String> {
-            if kept_in_place {
-                remove_contents_except(&dest, "node_modules").map_err(|err| format!("{}: {err}", dest.display()))?;
-            } else if !fresh {
-                remove_path(&dest).map_err(|err| format!("{}: {err}", dest.display()))?;
-            }
-            // The old version's bin links and the new one's are recreated,
-            // so targets are made executable again and dropped bins vanish.
-            if !fresh && let Some(nm) = bins::node_modules_of(&e.path) {
-                let old = old_bins.get(&e.path).cloned().unwrap_or_default();
-                for (name, _) in bins_of(e).into_iter().chain(old) {
-                    let _ = fs::remove_file(dir.join(nm).join(".bin").join(name));
-                }
-            }
-            if e.link {
-                let target_abs = dir.join(e.resolved.as_deref().unwrap_or_default());
-                let rel = relative_path(dest.parent().unwrap_or(dir), &target_abs);
-                return std::os::unix::fs::symlink(&rel, &dest).map_err(|err| format!("{}: {err}", dest.display()));
-            }
-            let pkg = pkg.expect("registry packages are stored before placing");
-            let how = policy.for_entry(pkg.downloaded);
-            link::materialize(&pkg.dir, &pkg.files, &dest, umask, e.has_install_script, how, &|| {
-                crate::store::mark_linked(&pkg.dir)
-            })
-            .map_err(|err| format!("{}: {err}", e.path))
-        };
-        let result = replace();
-        // Put the kept children back whatever happened above.
-        if let Some(aside) = &kept {
-            if !dest.is_dir() {
-                let _ = fs::create_dir_all(&dest);
-            }
-            if let Err(err) = fs::rename(aside, &nested) {
-                return Err(format!(
-                    "{}: could not restore {} ({err}); it is at {} until the next install",
-                    e.path,
-                    nested.display(),
-                    aside.display()
-                ));
-            }
-        }
-        result
-    };
-
-    // Download, verify and store each package; a package directly under a
-    // node_modules root is placed as soon as its store entry exists, while
-    // nested ones wait for their parents.
-    let mut locations: HashMap<String, Vec<usize>> = HashMap::new();
-    for (&i, integrity) in &integrity_of {
-        locations.entry(integrity.store_key()).or_default().push(i);
-    }
-    // Downloads wait on the network, not the CPU: keep many in flight
-    // regardless of core count (KITE_NETWORK_CONCURRENCY overrides).
-    let fetch_jobs = network_concurrency;
-    let stored = pool::map(&unique, fetch_jobs, |(integrity, url)| {
-        let key = integrity.store_key();
-        let pkg = store.ensure(integrity, url)?;
-        for &i in locations.get(&key).map(Vec::as_slice).unwrap_or_default() {
-            if depth(&lock.entries[i].path) == 1 && changed.contains(&i) {
-                place(i, Some(&pkg))?;
-            }
-        }
-        Ok::<_, String>((key, pkg))
-    })?;
-    if timing {
-        use std::sync::atomic::Ordering::Relaxed;
-        eprintln!(
-            "kite:   (thread time: download+unpack {} ms, {} MB, {} store entries replaced)",
-            crate::store::DOWNLOAD_US.load(Relaxed) / 1000,
-            crate::store::BYTES.load(Relaxed) / 1_000_000,
-            crate::store::TAMPERED.load(Relaxed)
-        );
-    }
-    mark("fetch+store");
-    let downloaded = stored.iter().filter(|(_, p)| p.downloaded).count();
-    let stored: HashMap<String, crate::store::StoredPackage> = stored.into_iter().collect();
-
-    // Downloads succeeded: remove what is no longer wanted. On a
-    // case-insensitive filesystem an unwanted `node_modules/FOO` can be the
-    // same folder as a wanted `node_modules/foo` that was just placed; that
-    // one stays.
-    let wanted_by_case: HashMap<String, Vec<&str>> = plan.install.iter().fold(HashMap::new(), |mut m, &i| {
-        let loc = lock.entries[i].path.as_str();
-        m.entry(loc.to_lowercase()).or_insert_with(Vec::new).push(loc);
-        m
-    });
-    for (loc, loc_bins) in &gone {
-        let path = dir.join(loc);
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let same_folder = wanted_by_case.get(&loc.to_lowercase()).is_some_and(|locs| {
-            locs.iter().any(|w| {
-                fs::symlink_metadata(dir.join(w)).is_ok_and(|m| (m.dev(), m.ino()) == (meta.dev(), meta.ino()))
-            })
-        });
-        if same_folder {
-            continue;
-        }
-        remove_path(&path).map_err(|e| format!("removing {}: {e}", path.display()))?;
-        if let Some(nm) = bins::node_modules_of(loc) {
-            for (name, _) in loc_bins {
-                let _ = fs::remove_file(dir.join(nm).join(".bin").join(name));
-            }
-        }
-    }
-
-    // Links and nested packages, shallowest first.
-    let mut by_depth: Vec<Vec<usize>> = Vec::new();
-    for &i in plan.install.iter().filter(|i| changed.contains(i)) {
-        let e = &lock.entries[i];
-        let d = depth(&e.path);
-        if d == 1 && !e.link {
-            continue;
-        }
-        if by_depth.len() <= d {
-            by_depth.resize(d + 1, Vec::new());
-        }
-        by_depth[d].push(i);
-    }
-    for level in &by_depth {
-        if level.is_empty() {
-            continue;
-        }
-        pool::map(level, opts.jobs * 2, |&i| {
-            let pkg = integrity_of.get(&i).map(|k| &stored[&k.store_key()]);
-            place(i, pkg)
-        })?;
-    }
-
-    mark("place");
     // Build: rebuild.js runs registry dependencies first, then links.
     let ctx = scripts::Context {
         command: match mode {
@@ -1112,103 +936,291 @@ pub fn reify(
         },
         node_env_production: opts.omit.dev,
     };
-    let mut deps: Vec<usize> = plan
-        .install
-        .iter()
-        .copied()
-        .filter(|&i| !lock.entries[i].link && changed.contains(&i))
-        .collect();
-    // rebuild.js: every link for ci; for install, changed links and the
-    // unchanged ones linked from the project root.
-    let mut links: Vec<usize> = plan
-        .install
-        .iter()
-        .copied()
-        .filter(|&i| {
-            let e = &lock.entries[i];
-            e.link
-                && (mode == Mode::Clean
-                    || changed.contains(&i)
-                    || depth(&e.path) == 1 && e.path.starts_with("node_modules/"))
-        })
-        .collect();
-    sort_nodes(&lock, &mut deps);
-    sort_nodes(&lock, &mut links);
-
-    let mut dep_nodes = Vec::new();
-    for &i in &deps {
-        let e = &lock.entries[i];
-        if !e.has_install_script {
-            continue;
-        }
-        let cwd = dir.join(&e.path);
-        let mut package = e.raw.clone();
-        package
-            .entry("name")
-            .or_insert_with(|| Value::String(e.location_name().to_string()));
-        if let Ok(on_disk) = read_manifest(&cwd)
-            && let Some(scripts) = on_disk.get("scripts")
-        {
-            package.insert("scripts".into(), scripts.clone());
-        }
-        dep_nodes.push(scripts::ScriptNode {
-            index: i,
-            location: e.path.clone(),
-            cwd,
-            package,
-            extra_env: node_env(e),
-            optional: e.optional,
-            implicit_gyp: true,
-        });
-    }
-    let mut failed: Vec<usize> = Vec::new();
     let mut linker = BinLinker::new(dir, umask);
-    if !opts.ignore_scripts {
-        failed.extend(scripts::run_phase(&dep_nodes, "preinstall", &ctx)?);
-    }
-    for &i in &deps {
-        let e = &lock.entries[i];
-        linker
-            .link(&e.path, &bins_of(e))
-            .map_err(|err| format!("linking bins of {}: {err}", e.path))?;
-    }
-    if !opts.ignore_scripts {
-        failed.extend(scripts::run_phase(&dep_nodes, "install", &ctx)?);
-        failed.extend(scripts::run_phase(&dep_nodes, "postinstall", &ctx)?);
-    }
-
-    let rebuilt: Vec<crate::fastpath::RebuiltLink> = links
-        .iter()
-        .map(|&i| {
-            let e = &lock.entries[i];
-            crate::fastpath::RebuiltLink {
-                location: e.path.clone(),
-                target: link_target(&lock, e).expect("checked above").path.clone(),
-                optional: e.optional,
-            }
-        })
-        .collect();
-    let link_extra: Vec<(Vec<(String, String)>, bool)> = links
-        .iter()
-        .map(|&i| {
-            let e = &lock.entries[i];
-            let new_link = match mode {
-                Mode::Clean => false,
-                Mode::Incremental { .. } => match previous {
-                    Previous::None => true,
-                    Previous::Same => false,
-                    Previous::Old(p) => p.entries.iter().all(|x| x.path != e.path),
-                },
+    // node_modules/.package-lock.json depends only on the lockfile, the plan
+    // and the linked folders' package.json files (which arborist reads
+    // before reify too), so its text is built on another thread while
+    // packages are placed and linked. It is written last: it must stay the
+    // newest thing in node_modules.
+    let (outcome, early_hidden_text) = std::thread::scope(|scope| {
+        let background = scope.spawn(|| hidden_lockfile_text(dir, &lock, &plan, &manifest.style, &reads));
+        let outcome = (|| -> Result<(usize, Vec<usize>, bool, Vec<crate::fastpath::RebuiltLink>), String> {
+            // `ci` just emptied the root node_modules, so nothing is at a package
+            // location directly inside it until this run places it there: no
+            // lookups, removals or bin unlinks are needed. Not where two locations
+            // differ only in case (one folder on a case-insensitive filesystem),
+            // not for links, and not for nested locations, which are inside a
+            // package folder this run just filled.
+            let fresh_tree = mode == Mode::Clean && {
+                let mut lower = HashSet::new();
+                plan.install
+                    .iter()
+                    .all(|&i| lower.insert(lock.entries[i].path.to_lowercase()))
             };
-            (node_env(link_target(&lock, e).expect("checked above")), new_link)
-        })
-        .collect();
-    let (link_failed, link_scripts_ran) = LinkRebuild::prepare(dir, &rebuilt, &links, &link_extra, &reads)?.run(
-        &mut linker,
-        &ctx,
-        opts.ignore_scripts,
-    )?;
-    failed.extend(link_failed);
+            let place = |i: usize, pkg: Option<&crate::store::StoredPackage>| -> Result<(), String> {
+                let e = &lock.entries[i];
+                let dest = dir.join(&e.path);
+                let fresh = fresh_tree && !e.link && depth(&e.path) == 1 && e.path.starts_with("node_modules/");
+                if let Some(parent) = dest.parent()
+                    && !(fresh && parent == root_nm)
+                {
+                    link::mkdirp(parent, umask).map_err(|err| format!("{}: {err}", parent.display()))?;
+                }
+                // A replaced package keeps its nested node_modules (unchanged
+                // children stay, as arborist moves retired unchanged nodes back).
+                // Only a real package folder qualifies: through a symlinked package
+                // the path would reach the link target's own node_modules.
+                let nested = dest.join("node_modules");
+                let is_real_dir = !fresh && fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir());
+                let mut kept = None;
+                let mut kept_in_place = false;
+                if !e.link && is_real_dir && fs::symlink_metadata(&nested).is_ok_and(|m| m.is_dir()) {
+                    let aside = dest.with_file_name(format!(
+                        ".{}.kite-nested-{}-{}",
+                        dest.file_name().and_then(|n| n.to_str()).unwrap_or("pkg"),
+                        std::process::id(),
+                        ASIDE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    ));
+                    match fs::rename(&nested, &aside) {
+                        Ok(()) => kept = Some(aside),
+                        // overlayfs without redirect_dir (Docker's containerd image
+                        // store) cannot move a folder from a lower image layer, so the
+                        // children stay where they are and only the rest is replaced.
+                        Err(err) if err.kind() == io::ErrorKind::CrossesDevices => kept_in_place = true,
+                        Err(err) => return Err(format!("{}: {err}", nested.display())),
+                    }
+                }
+                let replace = || -> Result<(), String> {
+                    if kept_in_place {
+                        remove_contents_except(&dest, "node_modules")
+                            .map_err(|err| format!("{}: {err}", dest.display()))?;
+                    } else if !fresh {
+                        remove_path(&dest).map_err(|err| format!("{}: {err}", dest.display()))?;
+                    }
+                    // The old version's bin links and the new one's are recreated,
+                    // so targets are made executable again and dropped bins vanish.
+                    if !fresh && let Some(nm) = bins::node_modules_of(&e.path) {
+                        let old = old_bins.get(&e.path).cloned().unwrap_or_default();
+                        for (name, _) in bins_of(e).into_iter().chain(old) {
+                            let _ = fs::remove_file(dir.join(nm).join(".bin").join(name));
+                        }
+                    }
+                    if e.link {
+                        let target_abs = dir.join(e.resolved.as_deref().unwrap_or_default());
+                        let rel = relative_path(dest.parent().unwrap_or(dir), &target_abs);
+                        return std::os::unix::fs::symlink(&rel, &dest)
+                            .map_err(|err| format!("{}: {err}", dest.display()));
+                    }
+                    let pkg = pkg.expect("registry packages are stored before placing");
+                    let how = policy.for_entry(pkg.downloaded);
+                    link::materialize(&pkg.dir, &pkg.files, &dest, umask, e.has_install_script, how, &|| {
+                        crate::store::mark_linked(&pkg.dir)
+                    })
+                    .map_err(|err| format!("{}: {err}", e.path))
+                };
+                let result = replace();
+                // Put the kept children back whatever happened above.
+                if let Some(aside) = &kept {
+                    if !dest.is_dir() {
+                        let _ = fs::create_dir_all(&dest);
+                    }
+                    if let Err(err) = fs::rename(aside, &nested) {
+                        return Err(format!(
+                            "{}: could not restore {} ({err}); it is at {} until the next install",
+                            e.path,
+                            nested.display(),
+                            aside.display()
+                        ));
+                    }
+                }
+                result
+            };
+
+            // Download, verify and store each package; a package directly under a
+            // node_modules root is placed as soon as its store entry exists, while
+            // nested ones wait for their parents.
+            let mut locations: HashMap<String, Vec<usize>> = HashMap::new();
+            for (&i, integrity) in &integrity_of {
+                locations.entry(integrity.store_key()).or_default().push(i);
+            }
+            // Downloads wait on the network, not the CPU: keep many in flight
+            // regardless of core count (KITE_NETWORK_CONCURRENCY overrides).
+            let fetch_jobs = network_concurrency;
+            let stored = pool::map(&unique, fetch_jobs, |(integrity, url)| {
+                let key = integrity.store_key();
+                let pkg = store.ensure(integrity, url)?;
+                for &i in locations.get(&key).map(Vec::as_slice).unwrap_or_default() {
+                    if depth(&lock.entries[i].path) == 1 && changed.contains(&i) {
+                        place(i, Some(&pkg))?;
+                    }
+                }
+                Ok::<_, String>((key, pkg))
+            })?;
+            if timing {
+                use std::sync::atomic::Ordering::Relaxed;
+                eprintln!(
+                    "kite:   (thread time: download+unpack {} ms, {} MB, {} store entries replaced)",
+                    crate::store::DOWNLOAD_US.load(Relaxed) / 1000,
+                    crate::store::BYTES.load(Relaxed) / 1_000_000,
+                    crate::store::TAMPERED.load(Relaxed)
+                );
+            }
+            mark("fetch+store");
+            let downloaded = stored.iter().filter(|(_, p)| p.downloaded).count();
+            let stored: HashMap<String, crate::store::StoredPackage> = stored.into_iter().collect();
+
+            // Downloads succeeded: remove what is no longer wanted. On a
+            // case-insensitive filesystem an unwanted `node_modules/FOO` can be the
+            // same folder as a wanted `node_modules/foo` that was just placed; that
+            // one stays.
+            let wanted_by_case: HashMap<String, Vec<&str>> = plan.install.iter().fold(HashMap::new(), |mut m, &i| {
+                let loc = lock.entries[i].path.as_str();
+                m.entry(loc.to_lowercase()).or_insert_with(Vec::new).push(loc);
+                m
+            });
+            for (loc, loc_bins) in &gone {
+                let path = dir.join(loc);
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                let same_folder = wanted_by_case.get(&loc.to_lowercase()).is_some_and(|locs| {
+                    locs.iter().any(|w| {
+                        fs::symlink_metadata(dir.join(w)).is_ok_and(|m| (m.dev(), m.ino()) == (meta.dev(), meta.ino()))
+                    })
+                });
+                if same_folder {
+                    continue;
+                }
+                remove_path(&path).map_err(|e| format!("removing {}: {e}", path.display()))?;
+                if let Some(nm) = bins::node_modules_of(loc) {
+                    for (name, _) in loc_bins {
+                        let _ = fs::remove_file(dir.join(nm).join(".bin").join(name));
+                    }
+                }
+            }
+
+            // Links and nested packages, shallowest first.
+            let mut by_depth: Vec<Vec<usize>> = Vec::new();
+            for &i in plan.install.iter().filter(|i| changed.contains(i)) {
+                let e = &lock.entries[i];
+                let d = depth(&e.path);
+                if d == 1 && !e.link {
+                    continue;
+                }
+                if by_depth.len() <= d {
+                    by_depth.resize(d + 1, Vec::new());
+                }
+                by_depth[d].push(i);
+            }
+            for level in &by_depth {
+                if level.is_empty() {
+                    continue;
+                }
+                pool::map(level, opts.jobs * 2, |&i| {
+                    let pkg = integrity_of.get(&i).map(|k| &stored[&k.store_key()]);
+                    place(i, pkg)
+                })?;
+            }
+
+            mark("place");
+            let mut deps: Vec<usize> = plan
+                .install
+                .iter()
+                .copied()
+                .filter(|&i| !lock.entries[i].link && changed.contains(&i))
+                .collect();
+            // rebuild.js: every link for ci; for install, changed links and the
+            // unchanged ones linked from the project root.
+            let mut links: Vec<usize> = plan
+                .install
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    let e = &lock.entries[i];
+                    e.link
+                        && (mode == Mode::Clean
+                            || changed.contains(&i)
+                            || depth(&e.path) == 1 && e.path.starts_with("node_modules/"))
+                })
+                .collect();
+            sort_nodes(&lock, &mut deps);
+            sort_nodes(&lock, &mut links);
+
+            let mut dep_nodes = Vec::new();
+            for &i in &deps {
+                let e = &lock.entries[i];
+                if !e.has_install_script {
+                    continue;
+                }
+                let cwd = dir.join(&e.path);
+                let mut package = e.raw.clone();
+                package
+                    .entry("name")
+                    .or_insert_with(|| Value::String(e.location_name().to_string()));
+                if let Ok(on_disk) = read_manifest(&cwd)
+                    && let Some(scripts) = on_disk.get("scripts")
+                {
+                    package.insert("scripts".into(), scripts.clone());
+                }
+                dep_nodes.push(scripts::ScriptNode {
+                    index: i,
+                    location: e.path.clone(),
+                    cwd,
+                    package,
+                    extra_env: node_env(e),
+                    optional: e.optional,
+                    implicit_gyp: true,
+                });
+            }
+            let mut failed: Vec<usize> = Vec::new();
+            if !opts.ignore_scripts {
+                failed.extend(scripts::run_phase(&dep_nodes, "preinstall", &ctx)?);
+            }
+            for &i in &deps {
+                let e = &lock.entries[i];
+                linker
+                    .link(&e.path, &bins_of(e))
+                    .map_err(|err| format!("linking bins of {}: {err}", e.path))?;
+            }
+            if !opts.ignore_scripts {
+                failed.extend(scripts::run_phase(&dep_nodes, "install", &ctx)?);
+                failed.extend(scripts::run_phase(&dep_nodes, "postinstall", &ctx)?);
+            }
+
+            let rebuilt: Vec<crate::fastpath::RebuiltLink> = links
+                .iter()
+                .map(|&i| {
+                    let e = &lock.entries[i];
+                    crate::fastpath::RebuiltLink {
+                        location: e.path.clone(),
+                        target: link_target(&lock, e).expect("checked above").path.clone(),
+                        optional: e.optional,
+                    }
+                })
+                .collect();
+            let link_extra: Vec<(Vec<(String, String)>, bool)> = links
+                .iter()
+                .map(|&i| {
+                    let e = &lock.entries[i];
+                    let new_link = match mode {
+                        Mode::Clean => false,
+                        Mode::Incremental { .. } => match previous {
+                            Previous::None => true,
+                            Previous::Same => false,
+                            Previous::Old(p) => p.entries.iter().all(|x| x.path != e.path),
+                        },
+                    };
+                    (node_env(link_target(&lock, e).expect("checked above")), new_link)
+                })
+                .collect();
+            let (link_failed, link_scripts_ran) = LinkRebuild::prepare(dir, &rebuilt, &links, &link_extra, &reads)?
+                .run(&mut linker, &ctx, opts.ignore_scripts)?;
+            failed.extend(link_failed);
+            Ok((downloaded, failed, link_scripts_ran, rebuilt))
+        })();
+        (outcome, background.join().expect("hidden lockfile thread"))
+    });
+    let (downloaded, failed, link_scripts_ran, rebuilt) = outcome?;
 
     mark("bins+scripts");
     // A failed optional package is removed with everything only it needed.
@@ -1244,7 +1256,12 @@ pub fn reify(
         && !made_dirs
         && !link_scripts_ran
         && !linker.made_links();
-    let hidden_text = hidden_lockfile_text(dir, &lock, &plan, &manifest.style, &reads)?;
+    // A failed optional package changed the plan.
+    let hidden_text = if any_failed {
+        hidden_lockfile_text(dir, &lock, &plan, &manifest.style, &reads)?
+    } else {
+        early_hidden_text?
+    };
     let kept = keep_hidden_lockfile(hidden_before.as_deref(), untouched, &hidden_text);
     if !kept {
         write_hidden_lockfile(dir, &hidden_text)

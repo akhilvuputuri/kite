@@ -196,9 +196,14 @@ impl<'a> BinLinker<'a> {
 /// like `readFile(file, 'utf8')`, and replaces it atomically.
 pub fn fix_bin(path: &Path, umask: u32) -> io::Result<()> {
     let real = fs::canonicalize(path)?;
-    link::make_private(&real)?;
     let mode = 0o777 & !umask;
-    fs::set_permissions(&real, fs::Permissions::from_mode(mode))?;
+    // A target that already has the mode needs no chmod, and so no private
+    // copy: it keeps sharing its inode with the store. (The CRLF rewrite
+    // below writes a new file and renames it over the link.)
+    if fs::metadata(&real)?.permissions().mode() & 0o7777 != mode {
+        link::make_private(&real)?;
+        fs::set_permissions(&real, fs::Permissions::from_mode(mode))?;
+    }
     let mut head = vec![0u8; 2048];
     let n = {
         use std::io::Read;
@@ -288,6 +293,41 @@ mod tests {
             ),
             PathBuf::from("../typescript/bin/tsc")
         );
+    }
+
+    #[test]
+    fn fix_bin_leaves_the_store_alone() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("kite-fixbin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("store");
+        let placed = dir.join("placed");
+        let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+        let mode = |p: &Path| fs::metadata(p).unwrap().mode() & 0o7777;
+
+        // Already 0o755: no chmod, so the link to the store stays.
+        fs::write(&store, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::hard_link(&store, &placed).unwrap();
+        fix_bin(&placed, 0o022).unwrap();
+        assert_eq!(ino(&placed), ino(&store));
+        assert_eq!(mode(&placed), 0o755);
+
+        // Another mode: the placed file gets its own inode first.
+        fix_bin(&placed, 0o077).unwrap();
+        assert_ne!(ino(&placed), ino(&store));
+        assert_eq!((mode(&placed), mode(&store)), (0o700, 0o755));
+
+        // A CRLF shebang is rewritten into a new file either way.
+        fs::remove_file(&placed).unwrap();
+        fs::write(&store, "#!/bin/sh\r\necho\r\n").unwrap();
+        fs::hard_link(&store, &placed).unwrap();
+        fix_bin(&placed, 0o022).unwrap();
+        assert_eq!(fs::read_to_string(&placed).unwrap(), "#!/bin/sh\necho\r\n");
+        assert_eq!(fs::read_to_string(&store).unwrap(), "#!/bin/sh\r\necho\r\n");
+        assert_eq!(mode(&placed), 0o755);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
