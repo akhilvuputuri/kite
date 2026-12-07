@@ -20,7 +20,7 @@ pub const SW_KEY_ORDER: [&str; 8] = [
     "dependencies",
 ];
 
-const PKG_META_KEYS: [&str; 18] = [
+pub const PKG_META_KEYS: [&str; 18] = [
     "version",
     "dependencies",
     "peerDependencies",

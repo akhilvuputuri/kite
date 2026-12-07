@@ -2,6 +2,7 @@
 //! a package-lock.json the way npm 10.9 does, then install it.
 
 mod build;
+mod extract;
 mod flags;
 mod npa;
 mod packument;

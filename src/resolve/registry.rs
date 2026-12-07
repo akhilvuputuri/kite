@@ -1,15 +1,21 @@
 //! Registry metadata: full packuments (npm's resolver uses full documents,
 //! not the abbreviated install format), cached on disk with ETag
 //! revalidation, fetched in parallel ahead of need, and npm-pick-manifest.
+//!
+//! Only the compact form of each document is kept in memory, and a copy of
+//! it is cached next to the body (`extract.rs`) so that a warm resolve
+//! reads about a fifth of the bytes and never re-indexes a body.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use serde_json::{Map, Value};
 
+use super::extract;
 use super::packument::{Packument, PickMeta};
 use crate::fetch;
 use crate::semver::{Range, Version};
@@ -82,13 +88,32 @@ impl Registry {
             None => (meta.clone().filter(|t| !t.is_empty()), 0),
         };
         let cached = body_path.exists();
-        let read_cached = || -> Result<Packument, String> {
-            let text = fs::read(&body_path).map_err(|e| format!("{name}: cached packument: {e}"))?;
-            Packument::parse(text).map_err(|e| format!("{name}: cached packument: {e}"))
+        let extract_path = extract::path(cache_dir, &safe);
+        // The extract when it matches the body and ETag, else the body,
+        // indexed, compacted and saved as the new extract.
+        let read_cached = |etag: Option<&str>| -> Result<Packument, String> {
+            let err = |e: &dyn std::fmt::Display| format!("{name}: cached packument: {e}");
+            // Metadata and bytes come from one open file, so a body replaced
+            // meanwhile can only make the key stale, never wrong.
+            let mut file = fs::File::open(&body_path).map_err(|e| err(&e))?;
+            let key = file.metadata().ok().and_then(|m| extract::Key::new(etag, &m));
+            if let Some(key) = &key
+                && let Some(payload) = extract::read(&extract_path, key)
+                && let Ok(p) = Packument::parse(payload)
+            {
+                return Ok(p);
+            }
+            let mut text = Vec::new();
+            file.read_to_end(&mut text).map_err(|e| err(&e))?;
+            let p = Packument::parse(text).map_err(|e| err(&e))?.compact();
+            if let Some(key) = &key {
+                extract::write(&extract_path, key, p.body());
+            }
+            Ok(p)
         };
         if cached
             && now_secs().saturating_sub(fetched_at) < FRESH_SECS
-            && let Ok(v) = read_cached()
+            && let Ok(v) = read_cached(etag.as_deref())
         {
             return Ok(v);
         }
@@ -99,18 +124,32 @@ impl Registry {
         match fetch::get_revalidate(&url, "application/json", if cached { etag.as_deref() } else { None }) {
             Ok(fetch::Revalidated::NotModified) => {
                 write_meta(etag.as_deref());
-                read_cached()
+                read_cached(etag.as_deref())
             }
             Ok(fetch::Revalidated::Fresh { body, etag }) => {
-                let value = Packument::parse(body).map_err(|e| format!("{name}: packument: {e}"))?;
+                let full = Packument::parse(body).map_err(|e| format!("{name}: packument: {e}"))?;
                 let _ = fs::create_dir_all(cache_dir);
                 let tmp = cache_dir.join(format!(
                     "{safe}.json.{}.{:?}",
                     std::process::id(),
                     thread::current().id()
                 ));
-                if fs::write(&tmp, value.body()).is_ok() && fs::rename(&tmp, &body_path).is_ok() {
-                    write_meta(etag.as_deref());
+                // The key is taken from the file as written, before the
+                // rename, so it describes exactly these bytes.
+                let written = fs::File::create(&tmp)
+                    .and_then(|mut f| f.write_all(full.body()).and_then(|()| f.metadata()))
+                    .and_then(|m| fs::rename(&tmp, &body_path).map(|()| m));
+                let value = full.compact();
+                match written {
+                    Ok(m) => {
+                        if let Some(key) = extract::Key::new(etag.as_deref(), &m) {
+                            extract::write(&extract_path, &key, value.body());
+                        }
+                        write_meta(etag.as_deref());
+                    }
+                    Err(_) => {
+                        let _ = fs::remove_file(&tmp);
+                    }
                 }
                 Ok(value)
             }
@@ -394,4 +433,139 @@ fn sha1_sri(hex: &str) -> Option<String> {
         "sha1-{}",
         base64::engine::general_purpose::STANDARD.encode(bytes?)
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DOC: &str = r#"{"name":"pkg","readme":"a long readme","dist-tags":{"latest":"2.0.0"},
+        "time":{"1.0.0":"2020-01-01T00:00:00.000Z","2.0.0":"2024-01-01T00:00:00.000Z"},
+        "versions":{"1.0.0":{"name":"pkg","version":"1.0.0","description":"one","dist":{"tarball":"t1"}},
+        "2.0.0":{"name":"pkg","version":"2.0.0","description":"two","dist":{"tarball":"t2"}}}}"#;
+
+    struct Cache {
+        dir: PathBuf,
+    }
+
+    impl Cache {
+        fn new(tag: &str) -> Cache {
+            let dir = std::env::temp_dir().join(format!("kite-registry-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let cache = Cache { dir };
+            cache.put(DOC, "\"e1\"");
+            cache
+        }
+
+        /// A cached body with an ETag fetched "now", so no request is made.
+        fn put(&self, body: &str, etag: &str) {
+            fs::write(self.dir.join("pkg.json"), body).unwrap();
+            fs::write(self.dir.join("pkg.etag"), format!("{etag}\n{}", now_secs())).unwrap();
+        }
+
+        fn load(&self) -> Result<Packument, String> {
+            Registry::load(&self.dir, "pkg")
+        }
+
+        fn extract(&self) -> PathBuf {
+            extract::path(&self.dir, "pkg")
+        }
+
+        /// Replaces the body with bytes of the same length and restores its
+        /// modification time, as if nothing had changed.
+        fn swap_body_keeping_metadata(&self, body: &str) {
+            let path = self.dir.join("pkg.json");
+            let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().len(), body.len() as u64);
+            fs::write(&path, body).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        }
+    }
+
+    impl Drop for Cache {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn version_of(p: &Packument, spec: &str, before: Option<&str>) -> String {
+        let m = pick(before, p, &PickSpec::Range(spec.into())).unwrap();
+        m["version"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn first_load_writes_a_compact_extract_that_later_loads_use() {
+        let c = Cache::new("use");
+        let p = c.load().unwrap();
+        assert_eq!(version_of(&p, "*", None), "2.0.0");
+        assert!(!String::from_utf8_lossy(p.body()).contains("readme"));
+        assert!(c.extract().exists());
+        // A same-length body with the same mtime is taken as unchanged: the
+        // extract is used and the (now invalid) body is never read.
+        c.swap_body_keeping_metadata(&"x".repeat(DOC.len()));
+        let again = c.load().unwrap();
+        assert_eq!(again.body(), p.body());
+    }
+
+    #[test]
+    fn a_rewritten_body_or_new_etag_rebuilds_the_extract() {
+        let c = Cache::new("rebuild");
+        c.load().unwrap();
+        let newer = DOC.replace("\"latest\":\"2.0.0\"", "\"latest\":\"1.0.0\"");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        c.put(&newer, "\"e1\"");
+        assert_eq!(version_of(&c.load().unwrap(), "*", None), "1.0.0");
+        // Same body, same metadata, different ETag: rebuilt from the body.
+        let before = fs::read(c.extract()).unwrap();
+        fs::write(c.dir.join("pkg.etag"), format!("\"e2\"\n{}", now_secs())).unwrap();
+        c.load().unwrap();
+        let after = fs::read(c.extract()).unwrap();
+        assert_ne!(before, after);
+        assert!(String::from_utf8_lossy(&after).contains("\t\"e2\"\n"));
+    }
+
+    #[test]
+    fn a_damaged_extract_is_rebuilt_not_trusted() {
+        let c = Cache::new("damaged");
+        let good = c.load().unwrap();
+        let whole = fs::read(c.extract()).unwrap();
+        let header_end = whole.iter().position(|&b| b == b'\n').unwrap();
+        let mut flipped = whole.clone();
+        flipped[header_end + 40] ^= 0x04;
+        for bad in [
+            whole[..whole.len() - 1].to_vec(),
+            whole[..whole.len() / 2].to_vec(),
+            Vec::new(),
+            flipped,
+        ] {
+            fs::write(c.extract(), &bad).unwrap();
+            let p = c.load().unwrap();
+            assert_eq!(p.body(), good.body());
+            assert_eq!(fs::read(c.extract()).unwrap(), whole);
+        }
+    }
+
+    #[test]
+    fn before_resolves_from_the_extract() {
+        let c = Cache::new("before");
+        c.load().unwrap();
+        let p = c.load().unwrap();
+        assert_eq!(version_of(&p, "*", Some("2022-01-01T00:00:00.000Z")), "1.0.0");
+        assert_eq!(version_of(&p, "*", None), "2.0.0");
+    }
+
+    #[test]
+    fn an_unwritable_extract_still_resolves() {
+        let c = Cache::new("readonly");
+        // A folder in the extract's place: every write of it fails.
+        fs::create_dir_all(c.extract()).unwrap();
+        assert_eq!(version_of(&c.load().unwrap(), "*", None), "2.0.0");
+        assert_eq!(version_of(&c.load().unwrap(), "*", None), "2.0.0");
+    }
 }
