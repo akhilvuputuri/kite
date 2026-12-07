@@ -13,10 +13,29 @@ How it was produced:
 - The top speed ideas were built as throwaway prototypes on copies of Kite and measured, with the npm parity
   harness and `cargo test` run after each (`lanes/30` to `lanes/34`). The patches are in `patches/`.
 
-Nothing in `src/` was changed. Every number comes from one 4-CPU Linux x64 sandbox, on tmpfs unless stated,
+The study itself changed nothing in `src/`. Every number comes from one 4-CPU Linux x64 sandbox, on tmpfs unless stated,
 with baseline and prototype binaries run alternately in the same session. Trust the ratios more than the
 absolute times. Bun always ran on its own `bun.lock`, so its rows are timing comparisons only: it does not
 produce npm's tree.
+
+## What has been implemented since
+
+Items 2, 3 and 6 of the suggested order, the registry-certificate part of item 4, and most of item 9 are now
+in the code on this branch (see `CHANGELOG.md`, "Unreleased"). Each change passed the npm or tsc parity
+harness and `cargo test`:
+
+- Custom certificate authorities and `.npmrc` proxy settings (part of Part 1, gap 1). Private and scoped
+  registries and auth tokens are still missing.
+- DNS cache, `KITE_LINK_MODE`, `kite fetch`, and the README's Docker section (ranked changes 2, 3, 9).
+- All nine defects in "Confirmed defects" except the cosmetic usage-text gap in the README command table.
+- The resolver changes (ranked change 5) and speculative prefetch (10).
+- The no-op fast path, parse-once and less serial work (4, 7), and fewer system calls (6).
+- The `kite build` coverage changes, without declaration files and the build record.
+
+Held back for a decision: libdeflate and jemalloc (each adds a C library), the `kite build` record that skips
+unchanged files (it slows clean builds by about 27 ms), oxc 0.162 (it prints some numbers in hex where tsc
+keeps them as written), and declaration files (97.2% match). Not started: workspaces, `overrides`, private
+registries and auth, the npm 11 and 12 profiles, and the README benchmark re-run.
 
 ## Summary
 

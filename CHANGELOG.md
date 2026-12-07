@@ -6,6 +6,71 @@
   program adds a file to a folder while it is being removed, as Finder does with
   `.DS_Store`. The removal is tried again, up to five times.
 
+### Networking and Docker
+
+- Custom certificate authorities are trusted: `cafile` from `.npmrc` or
+  `npm_config_cafile` replaces the built-in roots, as in npm; `NODE_EXTRA_CA_CERTS` and
+  `SSL_CERT_FILE` add to them. kite can now download behind a TLS-inspecting proxy.
+- npm's proxy settings (`https-proxy`, `proxy`, `noproxy`) are used instead of being
+  ignored, and `${VAR}` references in `.npmrc` are expanded as npm expands them.
+- Each registry host is resolved once per process, not once per request. Cold installs
+  on a slow resolver no longer wait on DNS.
+- `KITE_LINK_MODE=auto|hardlink|copy|clone`. `auto` (the default) copies from a store on
+  another filesystem or in a lower overlay layer, keeping modification times, so a later
+  Docker layer no longer pays overlayfs's copy-up. A failed hard link falls back per file,
+  with a notice, instead of silently copying for the rest of the run.
+- New command `kite fetch [--omit=...]`: fills the store from `package-lock.json` alone,
+  so a Docker layer can cache downloads until the lockfile changes.
+- README: a Docker section. Prune with `kite install --omit=dev`, not
+  `kite ci --omit=dev`.
+
+### Matching npm
+
+- Tarballs with several gzip members are unpacked in full, and trailing data is
+  rejected, as npm does. kite used to drop the files of later members.
+- Scripts get npm's `npm_config_*` variables, user agent, `npm_command` and node-gyp, so
+  `only-allow npm` and `node-gyp rebuild` work. A missing node-gyp is reported clearly.
+- `kite run` reads `.npmrc` and `npm_config_*` (`ignore-scripts`, `if-present`,
+  `loglevel`, `script-shell`) and refuses the workspaces settings.
+- `kite install` removes empty folders and stray entries from `node_modules` as
+  `npm install` does.
+- `kite install --omit=dev` reports the packages it removes.
+- The implicit `node-gyp rebuild` follows npm: it is skipped for a lockfile link with
+  no `scripts` key, and the root package now gets it.
+
+### Speed
+
+- Resolving reads registry metadata without building a full JSON tree and keeps a
+  compact copy next to each cached response. A fresh resolve of a 914-package project
+  with metadata cached went from 9.5 s and 4.9 GB to 0.76 s and 224 MB.
+- The resolver no longer recomputes every edge after each placement, and with a cold
+  metadata cache it fetches likely transitive dependencies ahead of time. The lockfile
+  is unchanged.
+- Linking, store checks and unpacking work relative to open folder descriptors: warm
+  `kite ci` is about 20 to 30% faster and cold installs 6 to 16% faster. Folders are no
+  longer chmodded after creation, so a folder in a setgid folder keeps the setgid bit,
+  as with npm.
+- A repeated `kite install` with nothing to do finishes in a few milliseconds. kite
+  records what it checked in its store and keeps npm's freshness walk; anything npm
+  would notice takes the full path.
+- `kite ci` caches its lockfile validation in the store and does less single-threaded
+  work in a warm install. `node_modules/.package-lock.json` is no longer rewritten when
+  its contents would not change.
+
+### kite build
+
+- `export * as ns from "x"` is rewritten as tsc does when `module` is ES2015 or unset,
+  and `import source` is refused.
+- Regex flags and `</script` are printed as written, and `createReactClass` calls no
+  longer gain a `displayName`.
+- Namespaces that hold only types are erased, as tsc does.
+- `.tsx` compiles under `jsx` "preserve" (to `.jsx`) and "react-native" (to `.js`).
+- Unset `target`, `alwaysStrict`, `rootDir` and `baseUrl` behaviour follow the installed
+  TypeScript 5, 6 or 7. With none installed, the settings those versions disagree on are
+  refused, naming the setting that settles each.
+- Build parity is checked against tsc 5.9.3, 6.0.3 and 7.0.2, and across every `module`
+  and `target` pair.
+
 ## 0.2.0
 
 - New command `kite build`: compiles a TypeScript project to JavaScript from its
