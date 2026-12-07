@@ -924,6 +924,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
             package,
             extra_env: node_env(e),
             optional: e.optional,
+            implicit_gyp: true,
         });
     }
     let mut failed: Vec<usize> = Vec::new();
@@ -948,6 +949,14 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
         let target = link_target(&lock, e).expect("checked above");
         let cwd = dir.join(&target.path);
         let package = read_manifest(&cwd)?;
+        // npm's implicit node-gyp build reaches a link loaded from
+        // package-lock.json only through the target's own `scripts`; a link
+        // npm creates itself (no lockfile, or a new link) shares them.
+        let new_link = match mode {
+            Mode::Clean => false,
+            Mode::Incremental { .. } => previous.is_none_or(|p| p.entries.iter().all(|x| x.path != e.path)),
+        };
+        let implicit_gyp = new_link || package.contains_key("scripts");
         link_nodes.push(scripts::ScriptNode {
             index: i,
             location: e.path.clone(),
@@ -955,6 +964,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
             package,
             extra_env: node_env(target),
             optional: e.optional,
+            implicit_gyp,
         });
     }
     if !opts.ignore_scripts {
