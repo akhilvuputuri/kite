@@ -10,13 +10,14 @@ use std::thread;
 
 use serde_json::{Map, Value};
 
+use super::packument::{Packument, PickMeta};
 use crate::fetch;
 use crate::semver::{Range, Version};
 
 /// npm's resolution also checks `engines.npm`; kite mirrors npm 10.9.9.
 pub const NPM_VERSION: &str = "10.9.9";
 
-type Slot = Result<Arc<Value>, String>;
+type Slot = Result<Arc<Packument>, String>;
 
 struct Shared {
     done: Mutex<HashMap<String, Slot>>,
@@ -68,7 +69,7 @@ impl Registry {
         }
     }
 
-    fn load(cache_dir: &PathBuf, name: &str) -> Result<Value, String> {
+    fn load(cache_dir: &PathBuf, name: &str) -> Result<Packument, String> {
         let safe: String = name.replace('/', "%2f");
         let body_path = cache_dir.join(format!("{safe}.json"));
         let meta_path = cache_dir.join(format!("{safe}.etag"));
@@ -81,9 +82,9 @@ impl Registry {
             None => (meta.clone().filter(|t| !t.is_empty()), 0),
         };
         let cached = body_path.exists();
-        let read_cached = || -> Result<Value, String> {
+        let read_cached = || -> Result<Packument, String> {
             let text = fs::read(&body_path).map_err(|e| format!("{name}: cached packument: {e}"))?;
-            serde_json::from_slice(&text).map_err(|e| format!("{name}: cached packument: {e}"))
+            Packument::parse(text).map_err(|e| format!("{name}: cached packument: {e}"))
         };
         if cached
             && now_secs().saturating_sub(fetched_at) < FRESH_SECS
@@ -101,14 +102,14 @@ impl Registry {
                 read_cached()
             }
             Ok(fetch::Revalidated::Fresh { body, etag }) => {
-                let value: Value = serde_json::from_slice(&body).map_err(|e| format!("{name}: packument: {e}"))?;
+                let value = Packument::parse(body).map_err(|e| format!("{name}: packument: {e}"))?;
                 let _ = fs::create_dir_all(cache_dir);
                 let tmp = cache_dir.join(format!(
                     "{safe}.json.{}.{:?}",
                     std::process::id(),
                     thread::current().id()
                 ));
-                if fs::write(&tmp, &body).is_ok() && fs::rename(&tmp, &body_path).is_ok() {
+                if fs::write(&tmp, value.body()).is_ok() && fs::rename(&tmp, &body_path).is_ok() {
                     write_meta(etag.as_deref());
                 }
                 Ok(value)
@@ -179,7 +180,7 @@ impl Registry {
         }
     }
 
-    pub fn packument(&self, name: &str) -> Result<Arc<Value>, String> {
+    pub fn packument(&self, name: &str) -> Result<Arc<Packument>, String> {
         self.enqueue(name, true);
         let mut done = self.shared.done.lock().unwrap();
         loop {
@@ -190,108 +191,105 @@ impl Registry {
         }
     }
 
-    fn engine_ok(&self, manifest: &Value) -> bool {
-        let Some(engines) = manifest.get("engines").and_then(Value::as_object) else {
-            return true;
-        };
-        let check = |want: Option<&Value>, have: Option<Version>| -> bool {
-            let Some(want) = want.and_then(Value::as_str) else {
-                return true;
-            };
-            let Some(have) = have else { return true };
-            Range::parse(want).is_some_and(|r| r.satisfies_including_prerelease(&have))
-        };
-        check(engines.get("node"), super::node_version()) && check(engines.get("npm"), Version::parse(NPM_VERSION))
-    }
-
-    fn is_before(&self, times: Option<&Map<String, Value>>, version: &str) -> bool {
-        let (Some(before), Some(times)) = (&self.before, times) else {
-            return true;
-        };
-        match times.get(version).and_then(Value::as_str) {
-            Some(t) => t <= before.as_str(),
-            None => true,
-        }
-    }
-
     /// npm-pick-manifest for a registry spec: a tag, an exact version or a
     /// range. Returns the chosen version's manifest.
-    pub fn pick(&self, packument: &Value, wanted: &PickSpec) -> Result<Map<String, Value>, String> {
-        let name = packument.get("name").and_then(Value::as_str).unwrap_or("?");
-        let empty = Map::new();
-        let versions = packument.get("versions").and_then(Value::as_object).unwrap_or(&empty);
-        let tags = packument.get("dist-tags").and_then(Value::as_object);
-        let times = if self.before.is_some() {
-            packument.get("time").and_then(Value::as_object)
-        } else {
-            None
-        };
-        let get = |v: &str| versions.get(v).and_then(Value::as_object).cloned();
-        let range_text = match wanted {
-            PickSpec::Tag(tag) => {
-                let ver = tags
-                    .and_then(|t| t.get(tag))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| format!("ETARGET: no dist-tag {tag:?} for {name}"))?;
-                if self.is_before(times, ver) {
-                    return get(ver).ok_or_else(|| format!("ETARGET: {name}@{ver} is missing"));
-                }
-                format!("<={ver}")
-            }
-            PickSpec::Version(v) => {
-                let clean = Version::parse(v).map(|v| v.to_string()).unwrap_or_else(|| v.clone());
-                if !self.is_before(times, &clean) {
-                    return Err(format!("ETARGET: {name}@{v} is newer than --before"));
-                }
-                return get(&clean).ok_or_else(|| format!("ETARGET: no version {v} of {name}"));
-            }
-            PickSpec::Range(r) => r.clone(),
-        };
-        let range_text = if range_text.trim().is_empty() {
-            "*".to_string()
-        } else {
-            range_text
-        };
-        let range = Range::parse(&range_text).ok_or_else(|| format!("invalid range {range_text:?} for {name}"))?;
-        // 1. dist-tags.latest when it qualifies.
-        if let Some(latest) = tags.and_then(|t| t.get("latest")).and_then(Value::as_str) {
-            let satisfies = range_text.trim() == "*" || Version::parse(latest).is_some_and(|v| range.satisfies(&v));
-            if satisfies
-                && let Some(m) = versions.get(latest)
-                && self.is_before(times, latest)
-                && self.engine_ok(m)
-                && !deprecated(m)
-            {
-                return Ok(m.as_object().cloned().unwrap_or_default());
-            }
-        }
-        // 2. Otherwise the best candidate.
-        let mut candidates: Vec<(Version, &Value)> = versions
-            .iter()
-            .filter(|(v, _)| self.is_before(times, v))
-            .filter_map(|(v, m)| Version::parse(v).map(|parsed| (parsed, m)))
-            .filter(|(v, _)| range.satisfies(v))
-            .collect();
-        if versions.is_empty() {
-            return Err(format!("ENOVERSIONS: no versions of {name} are available"));
-        }
-        candidates.sort_by(|(va, ma), (vb, mb)| {
-            let key = |m: &Value| {
-                let engine = self.engine_ok(m);
-                let dep = deprecated(m);
-                (!dep && engine, engine, !dep)
-            };
-            key(mb).cmp(&key(ma)).then_with(|| vb.cmp(va))
-        });
-        candidates
-            .first()
-            .and_then(|(_, m)| m.as_object().cloned())
-            .ok_or_else(|| format!("ETARGET: no matching version of {name} for {range_text:?}"))
+    pub fn pick(&self, packument: &Packument, wanted: &PickSpec) -> Result<Map<String, Value>, String> {
+        pick(self.before.as_deref(), packument, wanted)
     }
 }
 
-fn deprecated(m: &Value) -> bool {
-    match m.get("deprecated") {
+fn engine_ok(meta: &PickMeta) -> bool {
+    let Some(engines) = meta.engines.as_ref().and_then(Value::as_object) else {
+        return true;
+    };
+    let check = |want: Option<&Value>, have: Option<Version>| -> bool {
+        let Some(want) = want.and_then(Value::as_str) else {
+            return true;
+        };
+        let Some(have) = have else { return true };
+        Range::parse(want).is_some_and(|r| r.satisfies_including_prerelease(&have))
+    };
+    check(engines.get("node"), super::node_version()) && check(engines.get("npm"), Version::parse(NPM_VERSION))
+}
+
+fn is_before(before: Option<&str>, times: Option<&HashMap<String, String>>, version: &str) -> bool {
+    let (Some(before), Some(times)) = (before, times) else {
+        return true;
+    };
+    match times.get(version) {
+        Some(t) => t.as_str() <= before,
+        None => true,
+    }
+}
+
+/// npm-pick-manifest. Only the chosen version's manifest is parsed whole;
+/// candidates are ranked on their `engines` and `deprecated` alone.
+pub fn pick(before: Option<&str>, packument: &Packument, wanted: &PickSpec) -> Result<Map<String, Value>, String> {
+    let name = packument.name.as_deref().unwrap_or("?");
+    let tags = &packument.dist_tags;
+    let times = if before.is_some() { packument.times() } else { None };
+    let get = |v: &str| packument.manifest(v);
+    let range_text = match wanted {
+        PickSpec::Tag(tag) => {
+            let ver = tags
+                .get(tag)
+                .ok_or_else(|| format!("ETARGET: no dist-tag {tag:?} for {name}"))?;
+            if is_before(before, times, ver) {
+                return get(ver).ok_or_else(|| format!("ETARGET: {name}@{ver} is missing"));
+            }
+            format!("<={ver}")
+        }
+        PickSpec::Version(v) => {
+            let clean = Version::parse(v).map(|v| v.to_string()).unwrap_or_else(|| v.clone());
+            if !is_before(before, times, &clean) {
+                return Err(format!("ETARGET: {name}@{v} is newer than --before"));
+            }
+            return get(&clean).ok_or_else(|| format!("ETARGET: no version {v} of {name}"));
+        }
+        PickSpec::Range(r) => r.clone(),
+    };
+    let range_text = if range_text.trim().is_empty() {
+        "*".to_string()
+    } else {
+        range_text
+    };
+    let range = Range::parse(&range_text).ok_or_else(|| format!("invalid range {range_text:?} for {name}"))?;
+    // 1. dist-tags.latest when it qualifies.
+    if let Some(latest) = tags.get("latest") {
+        let satisfies = range_text.trim() == "*" || Version::parse(latest).is_some_and(|v| range.satisfies(&v));
+        if satisfies && packument.has(latest) && is_before(before, times, latest) {
+            let meta = packument.pick_meta(latest);
+            if engine_ok(&meta) && !deprecated(&meta) {
+                return Ok(get(latest).unwrap_or_default());
+            }
+        }
+    }
+    // 2. Otherwise the best candidate.
+    if packument.is_empty() {
+        return Err(format!("ENOVERSIONS: no versions of {name} are available"));
+    }
+    let mut candidates: Vec<((bool, bool, bool), Version, &str)> = packument
+        .versions()
+        .filter(|v| is_before(before, times, v))
+        .filter_map(|v| Version::parse(v).map(|parsed| (parsed, v)))
+        .filter(|(parsed, _)| range.satisfies(parsed))
+        .map(|(parsed, v)| {
+            let meta = packument.pick_meta(v);
+            let engine = engine_ok(&meta);
+            let dep = deprecated(&meta);
+            ((!dep && engine, engine, !dep), parsed, v)
+        })
+        .collect();
+    // Stable, like the old sort, so equal versions keep document order.
+    candidates.sort_by(|(ka, va, _), (kb, vb, _)| kb.cmp(ka).then_with(|| vb.cmp(va)));
+    candidates
+        .first()
+        .and_then(|(_, _, v)| get(v))
+        .ok_or_else(|| format!("ETARGET: no matching version of {name} for {range_text:?}"))
+}
+
+fn deprecated(m: &PickMeta) -> bool {
+    match &m.deprecated {
         Some(Value::String(s)) => !s.is_empty(),
         Some(Value::Bool(b)) => *b,
         _ => false,

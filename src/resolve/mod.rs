@@ -4,6 +4,7 @@
 mod build;
 mod flags;
 mod npa;
+mod packument;
 mod place;
 mod registry;
 mod save;
