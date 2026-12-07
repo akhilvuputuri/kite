@@ -444,6 +444,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
     let started = Instant::now();
     // Configuration errors must surface before node_modules is touched.
     let network_concurrency = network_concurrency()?;
+    let link_mode = crate::link_policy::from_env()?;
     let timing = std::env::var_os("KITE_TIMING").is_some();
     let mut last = Instant::now();
     let mut mark = |label: &str| {
@@ -502,6 +503,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
     let umask = current_umask();
     let mut plan = plan(&lock, &opts.omit, &platform)?;
     let store = Store::new(opts.store.clone(), umask);
+    let policy = crate::link_policy::Policy::decide(link_mode, &opts.store, &dir.join("node_modules"), opts.quiet);
 
     let bins_of = |e: &Entry| -> Vec<(String, String)> {
         if e.link {
@@ -678,7 +680,8 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
                 return std::os::unix::fs::symlink(&rel, &dest).map_err(|err| format!("{}: {err}", dest.display()));
             }
             let pkg = pkg.expect("registry packages are stored before placing");
-            link::materialize(&pkg.dir, &pkg.files, &dest, umask, e.has_install_script, &|| {
+            let how = policy.for_entry(pkg.downloaded);
+            link::materialize(&pkg.dir, &pkg.files, &dest, umask, e.has_install_script, how, &|| {
                 crate::store::mark_linked(&pkg.dir)
             })
             .map_err(|err| format!("{}: {err}", e.path))

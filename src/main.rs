@@ -10,6 +10,7 @@ mod install;
 mod integrity;
 mod json;
 mod link;
+mod link_policy;
 mod lockfile;
 mod lockmeta;
 mod platform;
