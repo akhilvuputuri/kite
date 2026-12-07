@@ -1,0 +1,120 @@
+From 8f994e800110ce26d3df21bcc83f7f6762e87e81 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 13:24:44 +0000
+Subject: [PATCH] idea 5: place nested packages on ci as soon as they and their
+ parent are ready
+
+---
+ src/install.rs | 66 +++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 62 insertions(+), 4 deletions(-)
+
+diff --git a/src/install.rs b/src/install.rs
+index edf5811..86148fa 100644
+--- a/src/install.rs
++++ b/src/install.rs
+@@ -711,16 +711,74 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+     // Downloads wait on the network, not the CPU: keep many in flight
+     // regardless of core count (KITE_NETWORK_CONCURRENCY overrides).
+     let fetch_jobs = network_concurrency;
++    // On `ci` a nested package is placed as soon as it is stored and its
++    // parent package is placed, instead of waiting for every download.
++    let path_idx: HashMap<&str, usize> = plan
++        .install
++        .iter()
++        .copied()
++        .filter(|i| changed.contains(i) && !lock.entries[*i].link)
++        .map(|i| (lock.entries[i].path.as_str(), i))
++        .collect();
++    let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
++    let mut parent_of: HashMap<usize, usize> = HashMap::new();
++    if mode == Mode::Clean {
++        for (&path, &i) in &path_idx {
++            if depth(path) > 1 && path.starts_with("node_modules/")
++                && let Some(&p) = crate::graph::parent_location(path).and_then(|pp| path_idx.get(pp))
++            {
++                children.entry(p).or_default().push(i);
++                parent_of.insert(i, p);
++            }
++        }
++    }
++    #[derive(Default)]
++    struct Early {
++        placed: HashSet<usize>,
++        claimed: HashSet<usize>,
++        stored: HashMap<String, std::sync::Arc<crate::store::StoredPackage>>,
++    }
++    let early = std::sync::Mutex::new(Early::default());
++    let chain = |start: Vec<usize>| -> Result<(), String> {
++        let mut stack = start;
++        while let Some(i) = stack.pop() {
++            let pkg = {
++                let mut st = early.lock().unwrap();
++                if st.claimed.contains(&i) || !st.placed.contains(&parent_of[&i]) {
++                    continue;
++                }
++                let Some(pkg) = st.stored.get(&integrity_of[&i].store_key()).cloned() else {
++                    continue;
++                };
++                st.claimed.insert(i);
++                pkg
++            };
++            place(i, Some(&pkg))?;
++            early.lock().unwrap().placed.insert(i);
++            if let Some(cs) = children.get(&i) {
++                stack.extend(cs.iter().copied());
++            }
++        }
++        Ok(())
++    };
+     let stored = pool::map(&unique, fetch_jobs, |(integrity, url)| {
+         let key = integrity.store_key();
+-        let pkg = store.ensure(integrity, url)?;
++        let pkg = std::sync::Arc::new(store.ensure(integrity, url)?);
++        early.lock().unwrap().stored.insert(key.clone(), pkg.clone());
+         for &i in locations.get(&key).map(Vec::as_slice).unwrap_or_default() {
+             if depth(&lock.entries[i].path) == 1 && changed.contains(&i) {
+                 place(i, Some(&pkg))?;
++                early.lock().unwrap().placed.insert(i);
++                if let Some(cs) = children.get(&i) {
++                    chain(cs.clone())?;
++                }
++            } else if parent_of.contains_key(&i) {
++                chain(vec![i])?;
+             }
+         }
+         Ok::<_, String>((key, pkg))
+     })?;
++    let claimed = early.into_inner().unwrap().claimed;
+     if timing {
+         use std::sync::atomic::Ordering::Relaxed;
+         eprintln!(
+@@ -732,7 +790,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+     }
+     mark("fetch+store");
+     let downloaded = stored.iter().filter(|(_, p)| p.downloaded).count();
+-    let stored: HashMap<String, crate::store::StoredPackage> = stored.into_iter().collect();
++    let stored: HashMap<String, std::sync::Arc<crate::store::StoredPackage>> = stored.into_iter().collect();
+ 
+     // Downloads succeeded: remove what is no longer wanted. On a
+     // case-insensitive filesystem an unwanted `node_modules/FOO` can be the
+@@ -769,7 +827,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+     for &i in plan.install.iter().filter(|i| changed.contains(i)) {
+         let e = &lock.entries[i];
+         let d = depth(&e.path);
+-        if d == 1 && !e.link {
++        if d == 1 && !e.link || claimed.contains(&i) {
+             continue;
+         }
+         if by_depth.len() <= d {
+@@ -782,7 +840,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+             continue;
+         }
+         pool::map(level, opts.jobs * 2, |&i| {
+-            let pkg = integrity_of.get(&i).map(|k| &stored[&k.store_key()]);
++            let pkg = integrity_of.get(&i).map(|k| &*stored[&k.store_key()]);
+             place(i, pkg)
+         })?;
+     }
+-- 
+2.43.0
+

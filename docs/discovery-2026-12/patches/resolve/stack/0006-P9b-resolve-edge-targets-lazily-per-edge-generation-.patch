@@ -1,0 +1,315 @@
+From 53fd866446a71deacbc326234385cf8a30a269bd Mon Sep 17 00:00:00 2001
+From: proto <a@b>
+Date: Mon, 7 Dec 2026 13:21:16 +0000
+Subject: [PATCH 6/6] P9b: resolve edge targets lazily per edge (generation
+ counter) instead of a full refresh on every query
+
+---
+ src/fetch.rs             | 13 ++++++--
+ src/resolve/packument.rs | 51 +++++++++++++++++++++++-----
+ src/resolve/tree.rs      | 72 +++++++++++++++++++++++++++++++++-------
+ 3 files changed, 112 insertions(+), 24 deletions(-)
+
+diff --git a/src/fetch.rs b/src/fetch.rs
+index c945593..434e7d4 100644
+--- a/src/fetch.rs
++++ b/src/fetch.rs
+@@ -151,10 +151,17 @@ pub fn check_registry_url(url: &str) -> Result<(), String> {
+ // sandbox's TLS-intercepting proxy CA is accepted.
+ fn bench_tls() -> ureq::tls::TlsConfig {
+     use ureq::tls::{PemItem, RootCerts, TlsConfig, parse_pem};
+-    let Some(path) = std::env::var_os("SSL_CERT_FILE") else { return TlsConfig::default() };
+-    let Ok(pem) = std::fs::read(path) else { return TlsConfig::default() };
++    let Some(path) = std::env::var_os("SSL_CERT_FILE") else {
++        return TlsConfig::default();
++    };
++    let Ok(pem) = std::fs::read(path) else {
++        return TlsConfig::default();
++    };
+     let certs: Vec<_> = parse_pem(&pem)
+-        .filter_map(|i| match i { Ok(PemItem::Certificate(c)) => Some(c.to_owned()), _ => None })
++        .filter_map(|i| match i {
++            Ok(PemItem::Certificate(c)) => Some(c.to_owned()),
++            _ => None,
++        })
+         .collect();
+     TlsConfig::builder().root_certs(RootCerts::from(certs)).build()
+ }
+diff --git a/src/resolve/packument.rs b/src/resolve/packument.rs
+index 682f3a8..c8e91d2 100644
+--- a/src/resolve/packument.rs
++++ b/src/resolve/packument.rs
+@@ -317,7 +317,9 @@ mod scan {
+                     }
+                 }
+                 _ => {
+-                    while self.i < self.b.len() && !matches!(self.b[self.i], b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t') {
++                    while self.i < self.b.len()
++                        && !matches!(self.b[self.i], b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t')
++                    {
+                         self.i += 1;
+                     }
+                     if self.i == start {
+@@ -355,10 +357,26 @@ mod scan {
+     /// Manifest fields kite reads (resolver, normalize_manifest, lockfile
+     /// metaFromNode, platform checks). `scripts` and `dist` are filtered below.
+     const KEEP: [&str; 20] = [
+-        "name", "version", "dependencies", "optionalDependencies", "peerDependencies",
+-        "peerDependenciesMeta", "bundleDependencies", "bundledDependencies", "acceptDependencies",
+-        "funding", "engines", "os", "cpu", "libc", "license", "_hasShrinkwrap", "hasInstallScript",
+-        "bin", "deprecated", "workspaces",
++        "name",
++        "version",
++        "dependencies",
++        "optionalDependencies",
++        "peerDependencies",
++        "peerDependenciesMeta",
++        "bundleDependencies",
++        "bundledDependencies",
++        "acceptDependencies",
++        "funding",
++        "engines",
++        "os",
++        "cpu",
++        "libc",
++        "license",
++        "_hasShrinkwrap",
++        "hasInstallScript",
++        "bin",
++        "deprecated",
++        "workspaces",
+     ];
+     const SCRIPTS: [&str; 3] = ["install", "preinstall", "postinstall"];
+     const DIST: [&str; 3] = ["tarball", "integrity", "shasum"];
+@@ -394,7 +412,10 @@ mod scan {
+     /// Writes the version manifest at `r` with only the kept members, each
+     /// value copied byte for byte.
+     pub fn trim(b: &[u8], r: Range<usize>, out: &mut Vec<u8>) -> Option<()> {
+-        let mut s = S { b: &b[..r.end], i: r.start };
++        let mut s = S {
++            b: &b[..r.end],
++            i: r.start,
++        };
+         s.ws();
+         if s.peek()? != b'{' {
+             return None;
+@@ -433,7 +454,12 @@ mod scan {
+ 
+     pub fn index(b: &[u8]) -> Option<Index> {
+         let mut s = S { b, i: 0 };
+-        let mut ix = Index { name: None, dist_tags: None, versions: Vec::new(), time: None };
++        let mut ix = Index {
++            name: None,
++            dist_tags: None,
++            versions: Vec::new(),
++            time: None,
++        };
+         s.object(|k, s| {
+             match k.as_str() {
+                 "name" => {
+@@ -477,7 +503,11 @@ mod tests {
+         for (k, v) in doc.versions.map(|v| v.0).unwrap_or_default() {
+             m.insert(k.into_owned(), span(body, v));
+         }
+-        (doc.name.map(Cow::into_owned), m.into_iter().collect(), doc.time.map(|t| span(body, t)))
++        (
++            doc.name.map(Cow::into_owned),
++            m.into_iter().collect(),
++            doc.time.map(|t| span(body, t)),
++        )
+     }
+ 
+     #[test]
+@@ -554,7 +584,10 @@ mod tests {
+                 n3 += scan::index(b).unwrap().versions.len();
+             }
+             let d = t.elapsed();
+-            eprintln!("round {round}: Value {:?}  typed+RawValue {:?}  scan {:?}  ({n} {n2} {n3} versions)", a, c, d);
++            eprintln!(
++                "round {round}: Value {:?}  typed+RawValue {:?}  scan {:?}  ({n} {n2} {n3} versions)",
++                a, c, d
++            );
+         }
+     }
+ }
+diff --git a/src/resolve/tree.rs b/src/resolve/tree.rs
+index f0033b3..29fbcc0 100644
+--- a/src/resolve/tree.rs
++++ b/src/resolve/tree.rs
+@@ -45,6 +45,8 @@ pub struct Edge {
+     pub to: Option<Id>,
+     pub peer_conflicted: bool,
+     pub detached: bool,
++    /// Tree generation at which `to` was last computed.
++    pub generation: u64,
+ }
+ 
+ #[derive(Clone, Debug, Default)]
+@@ -84,6 +86,8 @@ pub struct Tree {
+     pub root: Id,
+     dirty: HashSet<Id>,
+     all_dirty: bool,
++    /// Bumped on every structural change; edges resolve lazily against it.
++    generation: u64,
+ }
+ 
+ fn key(name: &str) -> String {
+@@ -140,6 +144,7 @@ impl Tree {
+             root: 0,
+             dirty: HashSet::new(),
+             all_dirty: true,
++            generation: 1,
+         };
+         let name = root_path.rsplit('/').next().unwrap_or("").to_string();
+         let root = tree.add_node(NewNode {
+@@ -176,7 +181,10 @@ impl Tree {
+             ..Default::default()
+         });
+         self.load_deps(id, n.load_dev);
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+         id
+     }
+ 
+@@ -207,7 +215,10 @@ impl Tree {
+             extraneous: true,
+             ..Default::default()
+         });
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+         id
+     }
+ 
+@@ -259,7 +270,10 @@ impl Tree {
+                 self.add_edge(id, EdgeType::Dev, &name, &spec);
+             }
+         }
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+     }
+ 
+     fn add_edge(&mut self, from: Id, ty: EdgeType, name: &str, spec: &str) {
+@@ -283,6 +297,7 @@ impl Tree {
+             to: None,
+             peer_conflicted: false,
+             detached: false,
++            generation: 0,
+         });
+         self.nodes[from].edges_out.push(id);
+     }
+@@ -422,14 +437,20 @@ impl Tree {
+         self.nodes[id].parent = Some(parent);
+         let new_path = join(&join(&self.nodes[parent].path.clone(), "node_modules"), &name);
+         self.change_path(id, &new_path);
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+     }
+ 
+     pub fn set_fs_parent(&mut self, id: Id, fs_parent: Id) {
+         self.unlink_from_parents(id);
+         self.nodes[fs_parent].fs_children.push(id);
+         self.nodes[id].fs_parent = Some(fs_parent);
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+     }
+ 
+     fn unlink_from_parents(&mut self, id: Id) {
+@@ -471,7 +492,10 @@ impl Tree {
+     pub fn detach(&mut self, id: Id) {
+         self.unlink_from_parents(id);
+         // A link's target leaves with it when the link was its only way in.
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+     }
+ 
+     /// Node.replace: `new` takes `old`'s place and children.
+@@ -501,13 +525,19 @@ impl Tree {
+             }
+             (None, None) => {}
+         }
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+     }
+ 
+     // ----- edges ----------------------------------------------------------
+ 
+     pub fn mark_dirty(&mut self) {
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+     }
+ 
+     /// Recomputes every live edge's target and every node's edgesIn.
+@@ -527,6 +557,7 @@ impl Tree {
+                 self.resolve(edge.from, &edge.name)
+             };
+             self.edges[e].to = to;
++            self.edges[e].generation = self.generation;
+             if let Some(t) = to {
+                 self.nodes[t].edges_in.push(e);
+             }
+@@ -536,8 +567,25 @@ impl Tree {
+     }
+ 
+     pub fn edge_to(&mut self, e: EdgeId) -> Option<Id> {
+-        self.refresh();
+-        self.edges[e].to
++        self.lazy_to(e)
++    }
++
++    /// The edge's target as a full `refresh` would compute it, resolving
++    /// only this edge. `edgesIn` stay stale until the next `refresh`.
++    fn lazy_to(&mut self, e: EdgeId) -> Option<Id> {
++        if (!self.all_dirty && self.dirty.is_empty())
++            || self.edges[e].detached
++            || self.edges[e].generation == self.generation
++        {
++            return self.edges[e].to;
++        }
++        let to = {
++            let edge = &self.edges[e];
++            self.resolve(edge.from, &edge.name)
++        };
++        self.edges[e].to = to;
++        self.edges[e].generation = self.generation;
++        to
+     }
+ 
+     pub fn edges_out(&self, id: Id) -> Vec<EdgeId> {
+@@ -560,8 +608,8 @@ impl Tree {
+ 
+     /// Edge.error === null
+     pub fn edge_valid(&mut self, e: EdgeId) -> bool {
+-        self.refresh();
+-        let (to, ty, from) = (self.edges[e].to, self.edges[e].ty, self.edges[e].from);
++        let to = self.lazy_to(e);
++        let (ty, from) = (self.edges[e].ty, self.edges[e].from);
+         let Some(to) = to else {
+             return ty.optional();
+         };
+-- 
+2.43.0
+

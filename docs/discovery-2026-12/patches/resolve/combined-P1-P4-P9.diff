@@ -1,0 +1,1170 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 71e4af8..c2143c9 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -461,7 +461,9 @@ version = "0.2.0"
+ dependencies = [
+  "base64 0.22.1",
+  "flate2",
++ "indexmap",
+  "libc",
++ "memchr",
+  "oxc",
+  "serde",
+  "serde_json",
+diff --git a/Cargo.toml b/Cargo.toml
+index 9c1abd2..e92dfab 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -16,9 +16,11 @@ path = "src/main.rs"
+ base64 = "0.22"
+ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+ libc = "0.2"
++memchr = "2"
+ oxc = { version = "0.158.0", default-features = false, features = ["ast_visit", "codegen", "semantic", "transformer"] }
+-serde = "1"
+-serde_json = { version = "1", features = ["preserve_order"] }
++indexmap = "2"
++serde = { version = "1", features = ["derive"] }
++serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+ sha1 = "0.10"
+ sha2 = "0.10"
+ tar = { version = "0.4", default-features = false }
+diff --git a/src/fetch.rs b/src/fetch.rs
+index c945593..434e7d4 100644
+--- a/src/fetch.rs
++++ b/src/fetch.rs
+@@ -151,10 +151,17 @@ pub fn check_registry_url(url: &str) -> Result<(), String> {
+ // sandbox's TLS-intercepting proxy CA is accepted.
+ fn bench_tls() -> ureq::tls::TlsConfig {
+     use ureq::tls::{PemItem, RootCerts, TlsConfig, parse_pem};
+-    let Some(path) = std::env::var_os("SSL_CERT_FILE") else { return TlsConfig::default() };
+-    let Ok(pem) = std::fs::read(path) else { return TlsConfig::default() };
++    let Some(path) = std::env::var_os("SSL_CERT_FILE") else {
++        return TlsConfig::default();
++    };
++    let Ok(pem) = std::fs::read(path) else {
++        return TlsConfig::default();
++    };
+     let certs: Vec<_> = parse_pem(&pem)
+-        .filter_map(|i| match i { Ok(PemItem::Certificate(c)) => Some(c.to_owned()), _ => None })
++        .filter_map(|i| match i {
++            Ok(PemItem::Certificate(c)) => Some(c.to_owned()),
++            _ => None,
++        })
+         .collect();
+     TlsConfig::builder().root_certs(RootCerts::from(certs)).build()
+ }
+diff --git a/src/resolve/mod.rs b/src/resolve/mod.rs
+index 9f6029b..cade1b0 100644
+--- a/src/resolve/mod.rs
++++ b/src/resolve/mod.rs
+@@ -4,6 +4,7 @@
+ mod build;
+ mod flags;
+ mod npa;
++mod packument;
+ mod place;
+ mod registry;
+ mod save;
+diff --git a/src/resolve/packument.rs b/src/resolve/packument.rs
+new file mode 100644
+index 0000000..c8e91d2
+--- /dev/null
++++ b/src/resolve/packument.rs
+@@ -0,0 +1,593 @@
++//! A packument held as its raw bytes plus an index: the top-level fields the
++//! resolver reads (`name`, `dist-tags`, the `versions` keys, `time`) are
++//! extracted with a borrowed, typed serde pass; each version's manifest stays
++//! an unparsed byte span until that version is actually considered.
++
++use std::borrow::Cow;
++use std::collections::HashMap;
++use std::ops::Range;
++use std::sync::OnceLock;
++
++use indexmap::IndexMap;
++use serde::Deserialize;
++use serde::de::{Deserializer, MapAccess, Visitor};
++use serde_json::value::RawValue;
++use serde_json::{Map, Value};
++
++pub struct Packument {
++    body: Vec<u8>,
++    pub name: Option<String>,
++    pub dist_tags: HashMap<String, String>,
++    /// Version key -> byte span of its manifest in `body`, in document order
++    /// (a later duplicate key replaces the value but keeps the position, as
++    /// serde_json's preserve_order map does).
++    versions: IndexMap<String, Range<usize>>,
++    time: Option<Range<usize>>,
++    times: OnceLock<HashMap<String, String>>,
++}
++
++#[derive(Deserialize)]
++struct Doc<'a> {
++    #[serde(borrow, default)]
++    name: Option<Cow<'a, str>>,
++    #[serde(rename = "dist-tags", borrow, default)]
++    dist_tags: Option<&'a RawValue>,
++    #[serde(borrow, default)]
++    versions: Option<Versions<'a>>,
++    #[serde(borrow, default)]
++    time: Option<&'a RawValue>,
++}
++
++struct Versions<'a>(Vec<(Cow<'a, str>, &'a RawValue)>);
++
++impl<'de: 'a, 'a> Deserialize<'de> for Versions<'a> {
++    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
++        struct V<'a>(std::marker::PhantomData<&'a ()>);
++        impl<'de: 'a, 'a> Visitor<'de> for V<'a> {
++            type Value = Versions<'a>;
++            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
++                f.write_str("a versions object")
++            }
++            fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<Self::Value, M::Error> {
++                let mut out = Vec::new();
++                while let Some((k, v)) = m.next_entry::<Cow<'a, str>, &'a RawValue>()? {
++                    out.push((k, v));
++                }
++                Ok(Versions(out))
++            }
++            // A non-object `versions` behaves like a missing one.
++            fn visit_unit<E>(self) -> Result<Self::Value, E> {
++                Ok(Versions(Vec::new()))
++            }
++        }
++        d.deserialize_any(V(std::marker::PhantomData))
++            .or_else(|_: D::Error| Ok(Versions(Vec::new())))
++    }
++}
++
++/// The two per-version fields npm-pick-manifest sorts candidates by.
++#[derive(Deserialize, Default)]
++pub struct PickMeta {
++    #[serde(default)]
++    pub engines: Option<Value>,
++    #[serde(default)]
++    pub deprecated: Option<Value>,
++}
++
++fn span(body: &[u8], raw: &RawValue) -> Range<usize> {
++    let start = raw.get().as_ptr() as usize - body.as_ptr() as usize;
++    start..start + raw.get().len()
++}
++
++fn string_map(raw: Option<&str>) -> HashMap<String, String> {
++    let Some(raw) = raw else { return HashMap::new() };
++    // Only string values matter (`as_str` in the old code); others are dropped.
++    let m: Map<String, Value> = serde_json::from_str(raw).unwrap_or_default();
++    m.into_iter()
++        .filter_map(|(k, v)| match v {
++            Value::String(s) => Some((k, s)),
++            _ => None,
++        })
++        .collect()
++}
++
++impl Packument {
++    /// Parses and then keeps only what the resolver can read: the `time`
++    /// map and each version's manifest trimmed to the fields kite uses.
++    /// The full document is dropped.
++    pub fn parse(body: Vec<u8>) -> Result<Packument, serde_json::Error> {
++        let full = Packument::parse_full(body)?;
++        Ok(full.compact())
++    }
++
++    fn compact(self) -> Packument {
++        let mut out = Vec::with_capacity(self.body.len() / 4);
++        let time = self.time.clone().map(|r| {
++            let start = out.len();
++            out.extend_from_slice(&self.body[r]);
++            start..out.len()
++        });
++        let mut versions = IndexMap::with_capacity(self.versions.len());
++        for (k, r) in &self.versions {
++            let start = out.len();
++            if scan::trim(&self.body, r.clone(), &mut out).is_none() {
++                out.truncate(start);
++                out.extend_from_slice(&self.body[r.clone()]);
++            }
++            versions.insert(k.clone(), start..out.len());
++        }
++        out.shrink_to_fit();
++        Packument {
++            body: out,
++            name: self.name,
++            dist_tags: self.dist_tags,
++            versions,
++            time,
++            times: OnceLock::new(),
++        }
++    }
++
++    pub fn parse_full(body: Vec<u8>) -> Result<Packument, serde_json::Error> {
++        if let Some(index) = scan::index(&body) {
++            let mut versions = IndexMap::with_capacity(index.versions.len());
++            for (k, r) in index.versions {
++                versions.insert(k, r);
++            }
++            let dist_tags = string_map(index.dist_tags.and_then(|r| std::str::from_utf8(&body[r]).ok()));
++            return Ok(Packument {
++                name: index.name,
++                dist_tags,
++                versions,
++                time: index.time,
++                body,
++                times: OnceLock::new(),
++            });
++        }
++        let (name, dist_tags, versions, time) = {
++            let doc: Doc = serde_json::from_slice(&body)?;
++            let mut versions = IndexMap::new();
++            for (k, v) in doc.versions.map(|v| v.0).unwrap_or_default() {
++                versions.insert(k.into_owned(), span(&body, v));
++            }
++            (
++                doc.name.map(Cow::into_owned),
++                string_map(doc.dist_tags.map(RawValue::get)),
++                versions,
++                doc.time.map(|t| span(&body, t)),
++            )
++        };
++        Ok(Packument {
++            body,
++            name,
++            dist_tags,
++            versions,
++            time,
++            times: OnceLock::new(),
++        })
++    }
++
++    /// The compact document as JSON (`name`, `dist-tags`, `time`, trimmed
++    /// `versions`), for the on-disk extract.
++    pub fn to_extract(&self) -> Vec<u8> {
++        let mut out = Vec::with_capacity(self.body.len() + 4096);
++        out.extend_from_slice(b"{\"name\":");
++        out.extend_from_slice(serde_json::to_string(&self.name).unwrap_or_default().as_bytes());
++        out.extend_from_slice(b",\"dist-tags\":");
++        out.extend_from_slice(serde_json::to_string(&self.dist_tags).unwrap_or_default().as_bytes());
++        if let Some(r) = &self.time {
++            out.extend_from_slice(b",\"time\":");
++            out.extend_from_slice(&self.body[r.clone()]);
++        }
++        out.extend_from_slice(b",\"versions\":{");
++        for (i, (k, r)) in self.versions.iter().enumerate() {
++            if i > 0 {
++                out.push(b',');
++            }
++            out.extend_from_slice(serde_json::to_string(k).unwrap_or_default().as_bytes());
++            out.push(b':');
++            out.extend_from_slice(&self.body[r.clone()]);
++        }
++        out.extend_from_slice(b"}}");
++        out
++    }
++
++    pub fn versions(&self) -> impl Iterator<Item = &str> {
++        self.versions.keys().map(String::as_str)
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.versions.is_empty()
++    }
++
++    pub fn has(&self, v: &str) -> bool {
++        self.versions.contains_key(v)
++    }
++
++    fn raw(&self, v: &str) -> Option<&[u8]> {
++        self.versions.get(v).map(|r| &self.body[r.clone()])
++    }
++
++    /// The whole manifest of one version, if it is an object.
++    pub fn manifest(&self, v: &str) -> Option<Map<String, Value>> {
++        serde_json::from_slice(self.raw(v)?).ok()
++    }
++
++    pub fn pick_meta(&self, v: &str) -> PickMeta {
++        self.raw(v)
++            .and_then(|r| serde_json::from_slice(r).ok())
++            .unwrap_or_default()
++    }
++
++    /// `time` as version -> timestamp (parsed once, only when `--before` asks).
++    pub fn times(&self) -> Option<&HashMap<String, String>> {
++        let span = self.time.clone()?;
++        Some(
++            self.times
++                .get_or_init(|| string_map(std::str::from_utf8(&self.body[span]).ok())),
++        )
++    }
++}
++
++/// A shallow scanner: walks the top-level object and the `versions` object,
++/// skipping every other value without building anything. Returns None on
++/// anything unexpected so the caller can fall back to the serde path.
++mod scan {
++    use std::ops::Range;
++
++    pub struct Index {
++        pub name: Option<String>,
++        pub dist_tags: Option<Range<usize>>,
++        pub versions: Vec<(String, Range<usize>)>,
++        pub time: Option<Range<usize>>,
++    }
++
++    struct S<'a> {
++        b: &'a [u8],
++        i: usize,
++    }
++
++    impl<'a> S<'a> {
++        fn ws(&mut self) {
++            while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t') {
++                self.i += 1;
++            }
++        }
++        fn peek(&self) -> Option<u8> {
++            self.b.get(self.i).copied()
++        }
++        fn eat(&mut self, c: u8) -> Option<()> {
++            self.ws();
++            (self.peek()? == c).then(|| self.i += 1)
++        }
++        /// At an opening quote: returns the content range and whether it has escapes.
++        fn string(&mut self) -> Option<(Range<usize>, bool)> {
++            if self.peek()? != b'"' {
++                return None;
++            }
++            let start = self.i + 1;
++            let mut j = start;
++            let mut esc = false;
++            loop {
++                let k = memchr::memchr2(b'"', b'\\', &self.b[j..])? + j;
++                if self.b[k] == b'\\' {
++                    esc = true;
++                    j = k + 2;
++                    continue;
++                }
++                self.i = k + 1;
++                return Some((start..k, esc));
++            }
++        }
++        fn key(&mut self) -> Option<String> {
++            self.ws();
++            let (r, esc) = self.string()?;
++            if esc {
++                serde_json::from_slice(&self.b[r.start - 1..r.end + 1]).ok()
++            } else {
++                std::str::from_utf8(&self.b[r]).ok().map(str::to_string)
++            }
++        }
++        /// Skips one value, returning its byte range.
++        fn value(&mut self) -> Option<Range<usize>> {
++            self.ws();
++            let start = self.i;
++            match self.peek()? {
++                b'"' => {
++                    self.string()?;
++                }
++                b'{' | b'[' => {
++                    let mut depth = 0usize;
++                    loop {
++                        match *self.b.get(self.i)? {
++                            b'"' => {
++                                self.string()?;
++                                continue;
++                            }
++                            b'{' | b'[' => depth += 1,
++                            b'}' | b']' => {
++                                depth -= 1;
++                                if depth == 0 {
++                                    self.i += 1;
++                                    break;
++                                }
++                            }
++                            _ => {}
++                        }
++                        self.i += 1;
++                    }
++                }
++                _ => {
++                    while self.i < self.b.len()
++                        && !matches!(self.b[self.i], b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t')
++                    {
++                        self.i += 1;
++                    }
++                    if self.i == start {
++                        return None;
++                    }
++                }
++            }
++            Some(start..self.i)
++        }
++        /// Iterates the members of an object, calling `f(key, self)`; `f` must consume the value.
++        fn object(&mut self, mut f: impl FnMut(String, &mut Self) -> Option<()>) -> Option<()> {
++            self.eat(b'{')?;
++            self.ws();
++            if self.peek()? == b'}' {
++                self.i += 1;
++                return Some(());
++            }
++            loop {
++                let k = self.key()?;
++                self.eat(b':')?;
++                f(k, self)?;
++                self.ws();
++                match self.peek()? {
++                    b',' => self.i += 1,
++                    b'}' => {
++                        self.i += 1;
++                        return Some(());
++                    }
++                    _ => return None,
++                }
++            }
++        }
++    }
++
++    /// Manifest fields kite reads (resolver, normalize_manifest, lockfile
++    /// metaFromNode, platform checks). `scripts` and `dist` are filtered below.
++    const KEEP: [&str; 20] = [
++        "name",
++        "version",
++        "dependencies",
++        "optionalDependencies",
++        "peerDependencies",
++        "peerDependenciesMeta",
++        "bundleDependencies",
++        "bundledDependencies",
++        "acceptDependencies",
++        "funding",
++        "engines",
++        "os",
++        "cpu",
++        "libc",
++        "license",
++        "_hasShrinkwrap",
++        "hasInstallScript",
++        "bin",
++        "deprecated",
++        "workspaces",
++    ];
++    const SCRIPTS: [&str; 3] = ["install", "preinstall", "postinstall"];
++    const DIST: [&str; 3] = ["tarball", "integrity", "shasum"];
++
++    fn filtered(s: &mut S, out: &mut Vec<u8>, keep: &dyn Fn(&str) -> bool) -> Option<()> {
++        s.ws();
++        if s.peek()? != b'{' {
++            let r = s.value()?;
++            out.extend_from_slice(&s.b[r]);
++            return Some(());
++        }
++        out.push(b'{');
++        let mut first = true;
++        s.object(|k, s| {
++            let key_start = out.len();
++            let _ = key_start;
++            let r = s.value()?;
++            if keep(&k) {
++                if !first {
++                    out.push(b',');
++                }
++                first = false;
++                out.extend_from_slice(serde_json::to_string(&k).ok()?.as_bytes());
++                out.push(b':');
++                out.extend_from_slice(&s.b[r]);
++            }
++            Some(())
++        })?;
++        out.push(b'}');
++        Some(())
++    }
++
++    /// Writes the version manifest at `r` with only the kept members, each
++    /// value copied byte for byte.
++    pub fn trim(b: &[u8], r: Range<usize>, out: &mut Vec<u8>) -> Option<()> {
++        let mut s = S {
++            b: &b[..r.end],
++            i: r.start,
++        };
++        s.ws();
++        if s.peek()? != b'{' {
++            return None;
++        }
++        out.push(b'{');
++        let mut first = true;
++        s.object(|k, s| {
++            let sub: Option<&[&str]> = match k.as_str() {
++                "scripts" => Some(&SCRIPTS),
++                "dist" => Some(&DIST),
++                _ if KEEP.contains(&k.as_str()) => None,
++                _ => {
++                    s.value()?;
++                    return Some(());
++                }
++            };
++            if !first {
++                out.push(b',');
++            }
++            first = false;
++            out.extend_from_slice(serde_json::to_string(&k).ok()?.as_bytes());
++            out.push(b':');
++            match sub {
++                Some(list) => filtered(s, out, &|x| list.contains(&x))?,
++                None => {
++                    let v = s.value()?;
++                    out.extend_from_slice(&s.b[v]);
++                }
++            }
++            Some(())
++        })?;
++        out.push(b'}');
++        s.ws();
++        (s.i == r.end).then_some(())
++    }
++
++    pub fn index(b: &[u8]) -> Option<Index> {
++        let mut s = S { b, i: 0 };
++        let mut ix = Index {
++            name: None,
++            dist_tags: None,
++            versions: Vec::new(),
++            time: None,
++        };
++        s.object(|k, s| {
++            match k.as_str() {
++                "name" => {
++                    let r = s.value()?;
++                    ix.name = serde_json::from_slice::<String>(&s.b[r]).ok();
++                }
++                "dist-tags" => ix.dist_tags = Some(s.value()?),
++                "time" => ix.time = Some(s.value()?),
++                "versions" => {
++                    s.ws();
++                    if s.peek()? == b'{' {
++                        // Duplicate keys: last value wins (handled by the caller's IndexMap).
++                        ix.versions.clear();
++                        s.object(|v, s| {
++                            let r = s.value()?;
++                            ix.versions.push((v, r));
++                            Some(())
++                        })?;
++                    } else {
++                        s.value()?;
++                    }
++                }
++                _ => {
++                    s.value()?;
++                }
++            }
++            Some(())
++        })?;
++        s.ws();
++        (s.i == b.len()).then_some(ix)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn serde_index(body: &[u8]) -> (Option<String>, Vec<(String, Range<usize>)>, Option<Range<usize>>) {
++        let doc: Doc = serde_json::from_slice(body).unwrap();
++        let mut m = IndexMap::new();
++        for (k, v) in doc.versions.map(|v| v.0).unwrap_or_default() {
++            m.insert(k.into_owned(), span(body, v));
++        }
++        (
++            doc.name.map(Cow::into_owned),
++            m.into_iter().collect(),
++            doc.time.map(|t| span(body, t)),
++        )
++    }
++
++    #[test]
++    fn scan_matches_serde_small() {
++        let body = br#"{"_id":"x","name":"xA","dist-tags":{"latest":"1.0.0"},"versions":{"1.0.0":{"a":[1,{"b":"}"}]},"2.0.0-b":{"c":"\\\""},"1.0.0":{"d":true}},"time":{"1.0.0":"2020"},"readme":"{[\"]"}"#;
++        let ix = scan::index(body).unwrap();
++        let mut m = IndexMap::new();
++        for (k, r) in ix.versions {
++            m.insert(k, r);
++        }
++        let (name, versions, time) = serde_index(body);
++        assert_eq!(ix.name, name);
++        assert_eq!(m.into_iter().collect::<Vec<_>>(), versions);
++        assert_eq!(ix.time, time);
++    }
++
++    /// KITE_SCAN_DIR=<store>/packuments cargo test scan_matches_serde_dir -- --ignored
++    #[test]
++    #[ignore]
++    fn scan_matches_serde_dir() {
++        let dir = std::env::var("KITE_SCAN_DIR").unwrap();
++        let mut n = 0;
++        for e in std::fs::read_dir(dir).unwrap().flatten() {
++            if !e.file_name().to_string_lossy().ends_with(".json") {
++                continue;
++            }
++            let body = std::fs::read(e.path()).unwrap();
++            let ix = scan::index(&body).unwrap_or_else(|| panic!("scan failed: {:?}", e.path()));
++            let mut m = IndexMap::new();
++            for (k, r) in ix.versions {
++                m.insert(k, r);
++            }
++            let (name, versions, time) = serde_index(&body);
++            assert_eq!(ix.name, name, "{:?}", e.path());
++            assert_eq!(m.into_iter().collect::<Vec<_>>(), versions, "{:?}", e.path());
++            assert_eq!(ix.time, time, "{:?}", e.path());
++            n += 1;
++        }
++        eprintln!("checked {n} packuments");
++    }
++
++    /// KITE_SCAN_DIR=<dir> cargo test --release parse_bench -- --ignored --nocapture
++    #[test]
++    #[ignore]
++    fn parse_bench() {
++        use std::time::Instant;
++        let dir = std::env::var("KITE_SCAN_DIR").unwrap();
++        let bodies: Vec<Vec<u8>> = std::fs::read_dir(dir)
++            .unwrap()
++            .flatten()
++            .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
++            .map(|e| std::fs::read(e.path()).unwrap())
++            .collect();
++        let total: usize = bodies.iter().map(Vec::len).sum();
++        eprintln!("{} documents, {} MB", bodies.len(), total >> 20);
++        for round in 0..3 {
++            let t = Instant::now();
++            let mut n = 0;
++            for b in &bodies {
++                let v: Value = serde_json::from_slice(b).unwrap();
++                n += v.get("versions").and_then(Value::as_object).map_or(0, |m| m.len());
++            }
++            let a = t.elapsed();
++            let t = Instant::now();
++            let mut n2 = 0;
++            for b in &bodies {
++                let doc: Doc = serde_json::from_slice(b).unwrap();
++                n2 += doc.versions.map_or(0, |v| v.0.len());
++            }
++            let c = t.elapsed();
++            let t = Instant::now();
++            let mut n3 = 0;
++            for b in &bodies {
++                n3 += scan::index(b).unwrap().versions.len();
++            }
++            let d = t.elapsed();
++            eprintln!(
++                "round {round}: Value {:?}  typed+RawValue {:?}  scan {:?}  ({n} {n2} {n3} versions)",
++                a, c, d
++            );
++        }
++    }
++}
+diff --git a/src/resolve/registry.rs b/src/resolve/registry.rs
+index 4aa8e88..560d374 100644
+--- a/src/resolve/registry.rs
++++ b/src/resolve/registry.rs
+@@ -10,13 +10,14 @@ use std::thread;
+ 
+ use serde_json::{Map, Value};
+ 
++use super::packument::{Packument, PickMeta};
+ use crate::fetch;
+ use crate::semver::{Range, Version};
+ 
+ /// npm's resolution also checks `engines.npm`; kite mirrors npm 10.9.9.
+ pub const NPM_VERSION: &str = "10.9.9";
+ 
+-type Slot = Result<Arc<Value>, String>;
++type Slot = Result<Arc<Packument>, String>;
+ 
+ struct Shared {
+     done: Mutex<HashMap<String, Slot>>,
+@@ -68,7 +69,7 @@ impl Registry {
+         }
+     }
+ 
+-    fn load(cache_dir: &PathBuf, name: &str) -> Result<Value, String> {
++    fn load(cache_dir: &PathBuf, name: &str) -> Result<Packument, String> {
+         let safe: String = name.replace('/', "%2f");
+         let body_path = cache_dir.join(format!("{safe}.json"));
+         let meta_path = cache_dir.join(format!("{safe}.etag"));
+@@ -81,13 +82,36 @@ impl Registry {
+             None => (meta.clone().filter(|t| !t.is_empty()), 0),
+         };
+         let cached = body_path.exists();
+-        let read_cached = || -> Result<Value, String> {
++        let extract_path = cache_dir.join(format!("{safe}.kx"));
++        // The extract is valid only for the exact body and ETag it was made from.
++        let header = |tag: Option<&str>, len: u64| format!("kx1\t{}\t{len}\n", tag.unwrap_or(""));
++        let write_extract = |p: &Packument, tag: Option<&str>, len: u64| {
++            let mut bytes = header(tag, len).into_bytes();
++            bytes.extend_from_slice(&p.to_extract());
++            let tmp = cache_dir.join(format!("{safe}.kx.{}.{:?}", std::process::id(), thread::current().id()));
++            if fs::write(&tmp, &bytes).is_err() || fs::rename(&tmp, &extract_path).is_err() {
++                let _ = fs::remove_file(&tmp);
++            }
++        };
++        let read_cached = |tag: Option<&str>| -> Result<Packument, String> {
++            let len = fs::metadata(&body_path).map(|m| m.len()).unwrap_or(u64::MAX);
++            if let Ok(mut bytes) = fs::read(&extract_path) {
++                let want = header(tag, len);
++                if bytes.starts_with(want.as_bytes()) {
++                    let rest = bytes.split_off(want.len());
++                    if let Ok(p) = Packument::parse_full(rest) {
++                        return Ok(p);
++                    }
++                }
++            }
+             let text = fs::read(&body_path).map_err(|e| format!("{name}: cached packument: {e}"))?;
+-            serde_json::from_slice(&text).map_err(|e| format!("{name}: cached packument: {e}"))
++            let p = Packument::parse(text).map_err(|e| format!("{name}: cached packument: {e}"))?;
++            write_extract(&p, tag, len);
++            Ok(p)
+         };
+         if cached
+             && now_secs().saturating_sub(fetched_at) < FRESH_SECS
+-            && let Ok(v) = read_cached()
++            && let Ok(v) = read_cached(etag.as_deref())
+         {
+             return Ok(v);
+         }
+@@ -98,17 +122,20 @@ impl Registry {
+         match fetch::get_revalidate(&url, "application/json", if cached { etag.as_deref() } else { None }) {
+             Ok(fetch::Revalidated::NotModified) => {
+                 write_meta(etag.as_deref());
+-                read_cached()
++                read_cached(etag.as_deref())
+             }
+             Ok(fetch::Revalidated::Fresh { body, etag }) => {
+-                let value: Value = serde_json::from_slice(&body).map_err(|e| format!("{name}: packument: {e}"))?;
+                 let _ = fs::create_dir_all(cache_dir);
+                 let tmp = cache_dir.join(format!(
+                     "{safe}.json.{}.{:?}",
+                     std::process::id(),
+                     thread::current().id()
+                 ));
+-                if fs::write(&tmp, &body).is_ok() && fs::rename(&tmp, &body_path).is_ok() {
++                let ok = fs::write(&tmp, &body).is_ok() && fs::rename(&tmp, &body_path).is_ok();
++                let len = body.len() as u64;
++                let value = Packument::parse(body).map_err(|e| format!("{name}: packument: {e}"))?;
++                if ok {
++                    write_extract(&value, etag.as_deref(), len);
+                     write_meta(etag.as_deref());
+                 }
+                 Ok(value)
+@@ -179,7 +206,7 @@ impl Registry {
+         }
+     }
+ 
+-    pub fn packument(&self, name: &str) -> Result<Arc<Value>, String> {
++    pub fn packument(&self, name: &str) -> Result<Arc<Packument>, String> {
+         self.enqueue(name, true);
+         let mut done = self.shared.done.lock().unwrap();
+         loop {
+@@ -190,8 +217,8 @@ impl Registry {
+         }
+     }
+ 
+-    fn engine_ok(&self, manifest: &Value) -> bool {
+-        let Some(engines) = manifest.get("engines").and_then(Value::as_object) else {
++    fn engine_ok(&self, meta: &PickMeta) -> bool {
++        let Some(engines) = meta.engines.as_ref().and_then(Value::as_object) else {
+             return true;
+         };
+         let check = |want: Option<&Value>, have: Option<Version>| -> bool {
+@@ -204,34 +231,27 @@ impl Registry {
+         check(engines.get("node"), super::node_version()) && check(engines.get("npm"), Version::parse(NPM_VERSION))
+     }
+ 
+-    fn is_before(&self, times: Option<&Map<String, Value>>, version: &str) -> bool {
++    fn is_before(&self, times: Option<&HashMap<String, String>>, version: &str) -> bool {
+         let (Some(before), Some(times)) = (&self.before, times) else {
+             return true;
+         };
+-        match times.get(version).and_then(Value::as_str) {
+-            Some(t) => t <= before.as_str(),
++        match times.get(version) {
++            Some(t) => t.as_str() <= before.as_str(),
+             None => true,
+         }
+     }
+ 
+     /// npm-pick-manifest for a registry spec: a tag, an exact version or a
+     /// range. Returns the chosen version's manifest.
+-    pub fn pick(&self, packument: &Value, wanted: &PickSpec) -> Result<Map<String, Value>, String> {
+-        let name = packument.get("name").and_then(Value::as_str).unwrap_or("?");
+-        let empty = Map::new();
+-        let versions = packument.get("versions").and_then(Value::as_object).unwrap_or(&empty);
+-        let tags = packument.get("dist-tags").and_then(Value::as_object);
+-        let times = if self.before.is_some() {
+-            packument.get("time").and_then(Value::as_object)
+-        } else {
+-            None
+-        };
+-        let get = |v: &str| versions.get(v).and_then(Value::as_object).cloned();
++    pub fn pick(&self, packument: &Packument, wanted: &PickSpec) -> Result<Map<String, Value>, String> {
++        let name = packument.name.as_deref().unwrap_or("?");
++        let tags = &packument.dist_tags;
++        let times = if self.before.is_some() { packument.times() } else { None };
++        let get = |v: &str| packument.manifest(v);
+         let range_text = match wanted {
+             PickSpec::Tag(tag) => {
+                 let ver = tags
+-                    .and_then(|t| t.get(tag))
+-                    .and_then(Value::as_str)
++                    .get(tag)
+                     .ok_or_else(|| format!("ETARGET: no dist-tag {tag:?} for {name}"))?;
+                 if self.is_before(times, ver) {
+                     return get(ver).ok_or_else(|| format!("ETARGET: {name}@{ver} is missing"));
+@@ -254,44 +274,44 @@ impl Registry {
+         };
+         let range = Range::parse(&range_text).ok_or_else(|| format!("invalid range {range_text:?} for {name}"))?;
+         // 1. dist-tags.latest when it qualifies.
+-        if let Some(latest) = tags.and_then(|t| t.get("latest")).and_then(Value::as_str) {
++        if let Some(latest) = tags.get("latest") {
+             let satisfies = range_text.trim() == "*" || Version::parse(latest).is_some_and(|v| range.satisfies(&v));
+-            if satisfies
+-                && let Some(m) = versions.get(latest)
+-                && self.is_before(times, latest)
+-                && self.engine_ok(m)
+-                && !deprecated(m)
+-            {
+-                return Ok(m.as_object().cloned().unwrap_or_default());
++            if satisfies && packument.has(latest) && self.is_before(times, latest) {
++                let meta = packument.pick_meta(latest);
++                if self.engine_ok(&meta) && !deprecated(&meta) {
++                    return Ok(get(latest).unwrap_or_default());
++                }
+             }
+         }
+         // 2. Otherwise the best candidate.
+-        let mut candidates: Vec<(Version, &Value)> = versions
+-            .iter()
+-            .filter(|(v, _)| self.is_before(times, v))
+-            .filter_map(|(v, m)| Version::parse(v).map(|parsed| (parsed, m)))
++        let candidates: Vec<(Version, &str)> = packument
++            .versions()
++            .filter(|v| self.is_before(times, v))
++            .filter_map(|v| Version::parse(v).map(|parsed| (parsed, v)))
+             .filter(|(v, _)| range.satisfies(v))
+             .collect();
+-        if versions.is_empty() {
++        if packument.is_empty() {
+             return Err(format!("ENOVERSIONS: no versions of {name} are available"));
+         }
+-        candidates.sort_by(|(va, ma), (vb, mb)| {
+-            let key = |m: &Value| {
+-                let engine = self.engine_ok(m);
+-                let dep = deprecated(m);
+-                (!dep && engine, engine, !dep)
+-            };
+-            key(mb).cmp(&key(ma)).then_with(|| vb.cmp(va))
+-        });
+-        candidates
++        let mut keyed: Vec<((bool, bool, bool), Version, &str)> = candidates
++            .into_iter()
++            .map(|(v, raw)| {
++                let meta = packument.pick_meta(raw);
++                let engine = self.engine_ok(&meta);
++                let dep = deprecated(&meta);
++                ((!dep && engine, engine, !dep), v, raw)
++            })
++            .collect();
++        keyed.sort_by(|(ka, va, _), (kb, vb, _)| kb.cmp(ka).then_with(|| vb.cmp(va)));
++        keyed
+             .first()
+-            .and_then(|(_, m)| m.as_object().cloned())
++            .and_then(|(_, _, raw)| get(raw))
+             .ok_or_else(|| format!("ETARGET: no matching version of {name} for {range_text:?}"))
+     }
+ }
+ 
+-fn deprecated(m: &Value) -> bool {
+-    match m.get("deprecated") {
++fn deprecated(m: &PickMeta) -> bool {
++    match &m.deprecated {
+         Some(Value::String(s)) => !s.is_empty(),
+         Some(Value::Bool(b)) => *b,
+         _ => false,
+diff --git a/src/resolve/tree.rs b/src/resolve/tree.rs
+index e56922e..29fbcc0 100644
+--- a/src/resolve/tree.rs
++++ b/src/resolve/tree.rs
+@@ -5,7 +5,7 @@
+ //! them current with targeted reloads; here every mutation marks the
+ //! affected trees dirty and the next read recomputes them for that tree.
+ 
+-use std::collections::HashSet;
++use std::collections::{HashMap, HashSet};
+ 
+ use serde_json::{Map, Value};
+ 
+@@ -45,6 +45,8 @@ pub struct Edge {
+     pub to: Option<Id>,
+     pub peer_conflicted: bool,
+     pub detached: bool,
++    /// Tree generation at which `to` was last computed.
++    pub generation: u64,
+ }
+ 
+ #[derive(Clone, Debug, Default)]
+@@ -59,6 +61,8 @@ pub struct Node {
+     pub fs_parent: Option<Id>,
+     /// Insertion-ordered children keyed by lowercased name.
+     pub children: Vec<(String, Id)>,
++    /// The same, as a lookup index.
++    pub child_index: HashMap<String, Id>,
+     pub fs_children: Vec<Id>,
+     pub is_link: bool,
+     pub target: Option<Id>,
+@@ -82,12 +86,24 @@ pub struct Tree {
+     pub root: Id,
+     dirty: HashSet<Id>,
+     all_dirty: bool,
++    /// Bumped on every structural change; edges resolve lazily against it.
++    generation: u64,
+ }
+ 
+ fn key(name: &str) -> String {
+     name.to_lowercase()
+ }
+ 
++/// `key(name)` without allocating when the name has no uppercase ASCII and
++/// no non-ASCII characters (every modern npm name).
++fn key_cow(name: &str) -> std::borrow::Cow<'_, str> {
++    if name.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
++        std::borrow::Cow::Borrowed(name)
++    } else {
++        std::borrow::Cow::Owned(key(name))
++    }
++}
++
+ pub fn join(base: &str, rel: &str) -> String {
+     if base.is_empty() {
+         rel.to_string()
+@@ -128,6 +144,7 @@ impl Tree {
+             root: 0,
+             dirty: HashSet::new(),
+             all_dirty: true,
++            generation: 1,
+         };
+         let name = root_path.rsplit('/').next().unwrap_or("").to_string();
+         let root = tree.add_node(NewNode {
+@@ -164,7 +181,10 @@ impl Tree {
+             ..Default::default()
+         });
+         self.load_deps(id, n.load_dev);
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+         id
+     }
+ 
+@@ -195,7 +215,10 @@ impl Tree {
+             extraneous: true,
+             ..Default::default()
+         });
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+         id
+     }
+ 
+@@ -247,7 +270,10 @@ impl Tree {
+                 self.add_edge(id, EdgeType::Dev, &name, &spec);
+             }
+         }
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+     }
+ 
+     fn add_edge(&mut self, from: Id, ty: EdgeType, name: &str, spec: &str) {
+@@ -271,6 +297,7 @@ impl Tree {
+             to: None,
+             peer_conflicted: false,
+             detached: false,
++            generation: 0,
+         });
+         self.nodes[from].edges_out.push(id);
+     }
+@@ -278,12 +305,7 @@ impl Tree {
+     // ----- structure ----------------------------------------------------
+ 
+     pub fn child(&self, parent: Id, name: &str) -> Option<Id> {
+-        let k = key(name);
+-        self.nodes[parent]
+-            .children
+-            .iter()
+-            .find(|(c, _)| *c == k)
+-            .map(|(_, id)| *id)
++        self.nodes[parent].child_index.get(key_cow(name).as_ref()).copied()
+     }
+ 
+     pub fn children(&self, id: Id) -> Vec<Id> {
+@@ -409,23 +431,38 @@ impl Tree {
+         {
+             self.detach(old);
+         }
+-        self.nodes[parent].children.push((key(&name), id));
++        let k = key(&name);
++        self.nodes[parent].child_index.insert(k.clone(), id);
++        self.nodes[parent].children.push((k, id));
+         self.nodes[id].parent = Some(parent);
+         let new_path = join(&join(&self.nodes[parent].path.clone(), "node_modules"), &name);
+         self.change_path(id, &new_path);
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+     }
+ 
+     pub fn set_fs_parent(&mut self, id: Id, fs_parent: Id) {
+         self.unlink_from_parents(id);
+         self.nodes[fs_parent].fs_children.push(id);
+         self.nodes[id].fs_parent = Some(fs_parent);
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+     }
+ 
+     fn unlink_from_parents(&mut self, id: Id) {
+         if let Some(p) = self.nodes[id].parent.take() {
+-            self.nodes[p].children.retain(|(_, c)| *c != id);
++            let node = &mut self.nodes[p];
++            if let Some(i) = node.children.iter().position(|(_, c)| *c == id) {
++                let (k, _) = node.children.remove(i);
++                if node.child_index.get(&k) == Some(&id) {
++                    node.child_index.remove(&k);
++                }
++            }
++            node.children.retain(|(_, c)| *c != id);
+         }
+         if let Some(p) = self.nodes[id].fs_parent.take() {
+             self.nodes[p].fs_children.retain(|c| *c != id);
+@@ -455,7 +492,10 @@ impl Tree {
+     pub fn detach(&mut self, id: Id) {
+         self.unlink_from_parents(id);
+         // A link's target leaves with it when the link was its only way in.
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+     }
+ 
+     /// Node.replace: `new` takes `old`'s place and children.
+@@ -485,13 +525,19 @@ impl Tree {
+             }
+             (None, None) => {}
+         }
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+     }
+ 
+     // ----- edges ----------------------------------------------------------
+ 
+     pub fn mark_dirty(&mut self) {
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+     }
+ 
+     /// Recomputes every live edge's target and every node's edgesIn.
+@@ -506,9 +552,12 @@ impl Tree {
+             if self.edges[e].detached {
+                 continue;
+             }
+-            let from = self.edges[e].from;
+-            let to = self.resolve(from, &self.edges[e].name.clone());
++            let to = {
++                let edge = &self.edges[e];
++                self.resolve(edge.from, &edge.name)
++            };
+             self.edges[e].to = to;
++            self.edges[e].generation = self.generation;
+             if let Some(t) = to {
+                 self.nodes[t].edges_in.push(e);
+             }
+@@ -518,8 +567,25 @@ impl Tree {
+     }
+ 
+     pub fn edge_to(&mut self, e: EdgeId) -> Option<Id> {
+-        self.refresh();
+-        self.edges[e].to
++        self.lazy_to(e)
++    }
++
++    /// The edge's target as a full `refresh` would compute it, resolving
++    /// only this edge. `edgesIn` stay stale until the next `refresh`.
++    fn lazy_to(&mut self, e: EdgeId) -> Option<Id> {
++        if (!self.all_dirty && self.dirty.is_empty())
++            || self.edges[e].detached
++            || self.edges[e].generation == self.generation
++        {
++            return self.edges[e].to;
++        }
++        let to = {
++            let edge = &self.edges[e];
++            self.resolve(edge.from, &edge.name)
++        };
++        self.edges[e].to = to;
++        self.edges[e].generation = self.generation;
++        to
+     }
+ 
+     pub fn edges_out(&self, id: Id) -> Vec<EdgeId> {
+@@ -527,12 +593,12 @@ impl Tree {
+     }
+ 
+     pub fn edge_out(&self, id: Id, name: &str) -> Option<EdgeId> {
+-        let k = key(name);
++        let k = key_cow(name);
+         self.nodes[id]
+             .edges_out
+             .iter()
+             .copied()
+-            .find(|&e| key(&self.edges[e].name) == k)
++            .find(|&e| key_cow(&self.edges[e].name) == k)
+     }
+ 
+     pub fn edges_in(&mut self, id: Id) -> Vec<EdgeId> {
+@@ -542,12 +608,12 @@ impl Tree {
+ 
+     /// Edge.error === null
+     pub fn edge_valid(&mut self, e: EdgeId) -> bool {
+-        self.refresh();
+-        let edge = self.edges[e].clone();
+-        let Some(to) = edge.to else {
+-            return edge.ty.optional();
++        let to = self.lazy_to(e);
++        let (ty, from) = (self.edges[e].ty, self.edges[e].from);
++        let Some(to) = to else {
++            return ty.optional();
+         };
+-        if edge.ty.peer() && self.nodes[to].parent == Some(edge.from) && !self.is_top(edge.from) {
++        if ty.peer() && self.nodes[to].parent == Some(from) && !self.is_top(from) {
+             return false;
+         }
+         self.satisfied_by(e, to)

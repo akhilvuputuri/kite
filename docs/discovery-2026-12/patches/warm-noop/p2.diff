@@ -1,0 +1,61 @@
+diff --git a/src/install.rs b/src/install.rs
+index edf5811..53fabc1 100644
+--- a/src/install.rs
++++ b/src/install.rs
+@@ -217,6 +217,16 @@ pub fn network_concurrency() -> Result<usize, String> {
+     }
+ }
+ 
++/// Threads that link packages into node_modules: KITE_LINK_JOBS, default
++/// the number of CPUs (prototype knob).
++fn link_jobs(jobs: usize) -> usize {
++    std::env::var("KITE_LINK_JOBS")
++        .ok()
++        .and_then(|v| v.parse().ok())
++        .filter(|&n: &usize| n > 0)
++        .unwrap_or(jobs)
++}
++
+ /// How `reify` treats an existing node_modules.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Mode {
+@@ -709,8 +719,12 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+         locations.entry(integrity.store_key()).or_default().push(i);
+     }
+     // Downloads wait on the network, not the CPU: keep many in flight
+-    // regardless of core count (KITE_NETWORK_CONCURRENCY overrides).
+-    let fetch_jobs = network_concurrency;
++    // regardless of core count (KITE_NETWORK_CONCURRENCY overrides). When
++    // every package is already stored the work is only linking, which is
++    // CPU and directory-lock bound, so use the link pool size instead.
++    let link_jobs = link_jobs(opts.jobs);
++    let all_stored = unique.iter().all(|(integrity, _)| store.has(integrity));
++    let fetch_jobs = if all_stored { link_jobs } else { network_concurrency };
+     let stored = pool::map(&unique, fetch_jobs, |(integrity, url)| {
+         let key = integrity.store_key();
+         let pkg = store.ensure(integrity, url)?;
+@@ -781,7 +795,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+         if level.is_empty() {
+             continue;
+         }
+-        pool::map(level, opts.jobs * 2, |&i| {
++        pool::map(level, link_jobs, |&i| {
+             let pkg = integrity_of.get(&i).map(|k| &stored[&k.store_key()]);
+             place(i, pkg)
+         })?;
+diff --git a/src/store.rs b/src/store.rs
+index 3980301..bd31620 100644
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -66,6 +66,11 @@ impl Store {
+         self.entries_dir().join(integrity.store_key())
+     }
+ 
++    /// Whether a complete entry exists (it may still fail verification).
++    pub fn has(&self, integrity: &Integrity) -> bool {
++        self.entry_dir(integrity).join("index").exists()
++    }
++
+     /// Returns the stored package, downloading and verifying it first if
+     /// needed. A stored entry whose files no longer match its index (edited
+     /// through a hard link, for example) is discarded and fetched again.

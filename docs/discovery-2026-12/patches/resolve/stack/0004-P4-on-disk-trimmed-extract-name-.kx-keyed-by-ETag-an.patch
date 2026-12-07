@@ -1,0 +1,114 @@
+From 68a47da356705b2265ee1c2b16b0d0531abed388 Mon Sep 17 00:00:00 2001
+From: proto <a@b>
+Date: Mon, 7 Dec 2026 13:00:30 +0000
+Subject: [PATCH 4/6] P4: on-disk trimmed extract (<name>.kx) keyed by ETag and
+ body length
+
+---
+ src/resolve/packument.rs | 25 +++++++++++++++++++++++++
+ src/resolve/registry.rs  | 33 +++++++++++++++++++++++++++++----
+ 2 files changed, 54 insertions(+), 4 deletions(-)
+
+diff --git a/src/resolve/packument.rs b/src/resolve/packument.rs
+index d6f575e..682f3a8 100644
+--- a/src/resolve/packument.rs
++++ b/src/resolve/packument.rs
+@@ -166,6 +166,31 @@ impl Packument {
+         })
+     }
+ 
++    /// The compact document as JSON (`name`, `dist-tags`, `time`, trimmed
++    /// `versions`), for the on-disk extract.
++    pub fn to_extract(&self) -> Vec<u8> {
++        let mut out = Vec::with_capacity(self.body.len() + 4096);
++        out.extend_from_slice(b"{\"name\":");
++        out.extend_from_slice(serde_json::to_string(&self.name).unwrap_or_default().as_bytes());
++        out.extend_from_slice(b",\"dist-tags\":");
++        out.extend_from_slice(serde_json::to_string(&self.dist_tags).unwrap_or_default().as_bytes());
++        if let Some(r) = &self.time {
++            out.extend_from_slice(b",\"time\":");
++            out.extend_from_slice(&self.body[r.clone()]);
++        }
++        out.extend_from_slice(b",\"versions\":{");
++        for (i, (k, r)) in self.versions.iter().enumerate() {
++            if i > 0 {
++                out.push(b',');
++            }
++            out.extend_from_slice(serde_json::to_string(k).unwrap_or_default().as_bytes());
++            out.push(b':');
++            out.extend_from_slice(&self.body[r.clone()]);
++        }
++        out.extend_from_slice(b"}}");
++        out
++    }
++
+     pub fn versions(&self) -> impl Iterator<Item = &str> {
+         self.versions.keys().map(String::as_str)
+     }
+diff --git a/src/resolve/registry.rs b/src/resolve/registry.rs
+index a9aa94d..560d374 100644
+--- a/src/resolve/registry.rs
++++ b/src/resolve/registry.rs
+@@ -82,13 +82,36 @@ impl Registry {
+             None => (meta.clone().filter(|t| !t.is_empty()), 0),
+         };
+         let cached = body_path.exists();
+-        let read_cached = || -> Result<Packument, String> {
++        let extract_path = cache_dir.join(format!("{safe}.kx"));
++        // The extract is valid only for the exact body and ETag it was made from.
++        let header = |tag: Option<&str>, len: u64| format!("kx1\t{}\t{len}\n", tag.unwrap_or(""));
++        let write_extract = |p: &Packument, tag: Option<&str>, len: u64| {
++            let mut bytes = header(tag, len).into_bytes();
++            bytes.extend_from_slice(&p.to_extract());
++            let tmp = cache_dir.join(format!("{safe}.kx.{}.{:?}", std::process::id(), thread::current().id()));
++            if fs::write(&tmp, &bytes).is_err() || fs::rename(&tmp, &extract_path).is_err() {
++                let _ = fs::remove_file(&tmp);
++            }
++        };
++        let read_cached = |tag: Option<&str>| -> Result<Packument, String> {
++            let len = fs::metadata(&body_path).map(|m| m.len()).unwrap_or(u64::MAX);
++            if let Ok(mut bytes) = fs::read(&extract_path) {
++                let want = header(tag, len);
++                if bytes.starts_with(want.as_bytes()) {
++                    let rest = bytes.split_off(want.len());
++                    if let Ok(p) = Packument::parse_full(rest) {
++                        return Ok(p);
++                    }
++                }
++            }
+             let text = fs::read(&body_path).map_err(|e| format!("{name}: cached packument: {e}"))?;
+-            Packument::parse(text).map_err(|e| format!("{name}: cached packument: {e}"))
++            let p = Packument::parse(text).map_err(|e| format!("{name}: cached packument: {e}"))?;
++            write_extract(&p, tag, len);
++            Ok(p)
+         };
+         if cached
+             && now_secs().saturating_sub(fetched_at) < FRESH_SECS
+-            && let Ok(v) = read_cached()
++            && let Ok(v) = read_cached(etag.as_deref())
+         {
+             return Ok(v);
+         }
+@@ -99,7 +122,7 @@ impl Registry {
+         match fetch::get_revalidate(&url, "application/json", if cached { etag.as_deref() } else { None }) {
+             Ok(fetch::Revalidated::NotModified) => {
+                 write_meta(etag.as_deref());
+-                read_cached()
++                read_cached(etag.as_deref())
+             }
+             Ok(fetch::Revalidated::Fresh { body, etag }) => {
+                 let _ = fs::create_dir_all(cache_dir);
+@@ -109,8 +132,10 @@ impl Registry {
+                     thread::current().id()
+                 ));
+                 let ok = fs::write(&tmp, &body).is_ok() && fs::rename(&tmp, &body_path).is_ok();
++                let len = body.len() as u64;
+                 let value = Packument::parse(body).map_err(|e| format!("{name}: packument: {e}"))?;
+                 if ok {
++                    write_extract(&value, etag.as_deref(), len);
+                     write_meta(etag.as_deref());
+                 }
+                 Ok(value)
+-- 
+2.43.0
+

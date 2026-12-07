@@ -1,0 +1,146 @@
+From 5f7f28727fe83df76a30e283a2c7792f4378f656 Mon Sep 17 00:00:00 2001
+From: proto <a@b>
+Date: Mon, 7 Dec 2026 12:44:35 +0000
+Subject: [PATCH 3/6] P3: keep only trimmed per-version manifests in memory;
+ drop full documents after indexing
+
+---
+ src/resolve/packument.rs | 114 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 114 insertions(+)
+
+diff --git a/src/resolve/packument.rs b/src/resolve/packument.rs
+index 8dcbc2f..d6f575e 100644
+--- a/src/resolve/packument.rs
++++ b/src/resolve/packument.rs
+@@ -92,7 +92,42 @@ fn string_map(raw: Option<&str>) -> HashMap<String, String> {
+ }
+ 
+ impl Packument {
++    /// Parses and then keeps only what the resolver can read: the `time`
++    /// map and each version's manifest trimmed to the fields kite uses.
++    /// The full document is dropped.
+     pub fn parse(body: Vec<u8>) -> Result<Packument, serde_json::Error> {
++        let full = Packument::parse_full(body)?;
++        Ok(full.compact())
++    }
++
++    fn compact(self) -> Packument {
++        let mut out = Vec::with_capacity(self.body.len() / 4);
++        let time = self.time.clone().map(|r| {
++            let start = out.len();
++            out.extend_from_slice(&self.body[r]);
++            start..out.len()
++        });
++        let mut versions = IndexMap::with_capacity(self.versions.len());
++        for (k, r) in &self.versions {
++            let start = out.len();
++            if scan::trim(&self.body, r.clone(), &mut out).is_none() {
++                out.truncate(start);
++                out.extend_from_slice(&self.body[r.clone()]);
++            }
++            versions.insert(k.clone(), start..out.len());
++        }
++        out.shrink_to_fit();
++        Packument {
++            body: out,
++            name: self.name,
++            dist_tags: self.dist_tags,
++            versions,
++            time,
++            times: OnceLock::new(),
++        }
++    }
++
++    pub fn parse_full(body: Vec<u8>) -> Result<Packument, serde_json::Error> {
+         if let Some(index) = scan::index(&body) {
+             let mut versions = IndexMap::with_capacity(index.versions.len());
+             for (k, r) in index.versions {
+@@ -292,6 +327,85 @@ mod scan {
+         }
+     }
+ 
++    /// Manifest fields kite reads (resolver, normalize_manifest, lockfile
++    /// metaFromNode, platform checks). `scripts` and `dist` are filtered below.
++    const KEEP: [&str; 20] = [
++        "name", "version", "dependencies", "optionalDependencies", "peerDependencies",
++        "peerDependenciesMeta", "bundleDependencies", "bundledDependencies", "acceptDependencies",
++        "funding", "engines", "os", "cpu", "libc", "license", "_hasShrinkwrap", "hasInstallScript",
++        "bin", "deprecated", "workspaces",
++    ];
++    const SCRIPTS: [&str; 3] = ["install", "preinstall", "postinstall"];
++    const DIST: [&str; 3] = ["tarball", "integrity", "shasum"];
++
++    fn filtered(s: &mut S, out: &mut Vec<u8>, keep: &dyn Fn(&str) -> bool) -> Option<()> {
++        s.ws();
++        if s.peek()? != b'{' {
++            let r = s.value()?;
++            out.extend_from_slice(&s.b[r]);
++            return Some(());
++        }
++        out.push(b'{');
++        let mut first = true;
++        s.object(|k, s| {
++            let key_start = out.len();
++            let _ = key_start;
++            let r = s.value()?;
++            if keep(&k) {
++                if !first {
++                    out.push(b',');
++                }
++                first = false;
++                out.extend_from_slice(serde_json::to_string(&k).ok()?.as_bytes());
++                out.push(b':');
++                out.extend_from_slice(&s.b[r]);
++            }
++            Some(())
++        })?;
++        out.push(b'}');
++        Some(())
++    }
++
++    /// Writes the version manifest at `r` with only the kept members, each
++    /// value copied byte for byte.
++    pub fn trim(b: &[u8], r: Range<usize>, out: &mut Vec<u8>) -> Option<()> {
++        let mut s = S { b: &b[..r.end], i: r.start };
++        s.ws();
++        if s.peek()? != b'{' {
++            return None;
++        }
++        out.push(b'{');
++        let mut first = true;
++        s.object(|k, s| {
++            let sub: Option<&[&str]> = match k.as_str() {
++                "scripts" => Some(&SCRIPTS),
++                "dist" => Some(&DIST),
++                _ if KEEP.contains(&k.as_str()) => None,
++                _ => {
++                    s.value()?;
++                    return Some(());
++                }
++            };
++            if !first {
++                out.push(b',');
++            }
++            first = false;
++            out.extend_from_slice(serde_json::to_string(&k).ok()?.as_bytes());
++            out.push(b':');
++            match sub {
++                Some(list) => filtered(s, out, &|x| list.contains(&x))?,
++                None => {
++                    let v = s.value()?;
++                    out.extend_from_slice(&s.b[v]);
++                }
++            }
++            Some(())
++        })?;
++        out.push(b'}');
++        s.ws();
++        (s.i == r.end).then_some(())
++    }
++
+     pub fn index(b: &[u8]) -> Option<Index> {
+         let mut s = S { b, i: 0 };
+         let mut ix = Index { name: None, dist_tags: None, versions: Vec::new(), time: None };
+-- 
+2.43.0
+

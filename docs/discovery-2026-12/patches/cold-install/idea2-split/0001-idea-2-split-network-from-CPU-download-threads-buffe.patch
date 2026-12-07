@@ -1,0 +1,276 @@
+From ff125e2fb4ebff05bd12a794d2420a2280c0a90d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 12:44:36 +0000
+Subject: [PATCH] idea 2: split network from CPU (download threads buffer
+ tarballs <= 2 MiB, one unpack worker per core; larger ones stream on the
+ download thread)
+
+---
+ src/fetch.rs   | 12 ++++++-
+ src/install.rs | 72 +++++++++++++++++++++++++++++++++++++----
+ src/store.rs   | 88 +++++++++++++++++++++++++++++++++++++++++++++-----
+ 3 files changed, 156 insertions(+), 16 deletions(-)
+
+diff --git a/src/fetch.rs b/src/fetch.rs
+index c945593..1a8e4a7 100644
+--- a/src/fetch.rs
++++ b/src/fetch.rs
+@@ -105,6 +105,11 @@ pub fn get_revalidate(url: &str, accept: &str, etag: Option<&str>) -> Result<Rev
+ /// Opens `url` and returns its body as a stream once the response is 200,
+ /// retrying connection failures, 429 and 5xx like `get`.
+ pub fn open(url: &str) -> Result<Box<dyn Read + Send>, HttpError> {
++    open_sized(url).map(|(body, _)| body)
++}
++
++/// `open`, also returning the response's Content-Length when it has one.
++pub fn open_sized(url: &str) -> Result<(Box<dyn Read + Send>, Option<u64>), HttpError> {
+     let mut last = None;
+     for attempt in 0..ATTEMPTS {
+         if attempt > 0 {
+@@ -122,7 +127,12 @@ pub fn open(url: &str) -> Result<Box<dyn Read + Send>, HttpError> {
+         };
+         let status = response.status().as_u16();
+         if status == 200 {
+-            return Ok(Box::new(response.into_body().into_reader().take(MAX_BODY)));
++            let length = response
++                .headers()
++                .get("content-length")
++                .and_then(|v| v.to_str().ok())
++                .and_then(|v| v.parse::<u64>().ok());
++            return Ok((Box::new(response.into_body().into_reader().take(MAX_BODY)), length));
+         }
+         let error = HttpError {
+             message: format!("GET {url}: HTTP {status}"),
+diff --git a/src/install.rs b/src/install.rs
+index edf5811..12e5425 100644
+--- a/src/install.rs
++++ b/src/install.rs
+@@ -711,16 +711,74 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+     // Downloads wait on the network, not the CPU: keep many in flight
+     // regardless of core count (KITE_NETWORK_CONCURRENCY overrides).
+     let fetch_jobs = network_concurrency;
+-    let stored = pool::map(&unique, fetch_jobs, |(integrity, url)| {
+-        let key = integrity.store_key();
+-        let pkg = store.ensure(integrity, url)?;
+-        for &i in locations.get(&key).map(Vec::as_slice).unwrap_or_default() {
++    // Network and CPU work are split: `fetch_jobs` download threads read
++    // small tarballs whole into memory and hand them to one worker per core,
++    // which verifies, unpacks, stores and places them. Tarballs above
++    // KITE_STREAM_MIN bytes (default 2 MiB, as Bun) are streamed and
++    // unpacked on their download thread.
++    let env_num = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(d);
++    let buffer_max = env_num("KITE_STREAM_MIN", 2 << 20) as u64;
++    let cpu_jobs = env_num("KITE_CPU_WORKERS", pool::default_jobs()).max(1);
++    let place_new = |key: &str, pkg: &crate::store::StoredPackage| -> Result<(), String> {
++        for &i in locations.get(key).map(Vec::as_slice).unwrap_or_default() {
+             if depth(&lock.entries[i].path) == 1 && changed.contains(&i) {
+-                place(i, Some(&pkg))?;
++                place(i, Some(pkg))?;
+             }
+         }
+-        Ok::<_, String>((key, pkg))
+-    })?;
++        Ok(())
++    };
++    let done: std::sync::Mutex<Vec<(String, crate::store::StoredPackage)>> = std::sync::Mutex::new(Vec::new());
++    let cpu_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
++    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>)>(cpu_jobs * 2);
++    let rx = std::sync::Mutex::new(rx);
++    let indexes: Vec<usize> = (0..unique.len()).collect();
++    let net_result = std::thread::scope(|scope| {
++        for _ in 0..cpu_jobs {
++            scope.spawn(|| {
++                loop {
++                    let job = rx.lock().unwrap().recv();
++                    let Ok((i, buf)) = job else { return };
++                    // After a failure keep draining so no download blocks.
++                    if cpu_error.lock().unwrap().is_some() {
++                        continue;
++                    }
++                    let (integrity, url) = &unique[i];
++                    let key = integrity.store_key();
++                    let r = store
++                        .store_buffer(integrity, url, buf)
++                        .and_then(|pkg| place_new(&key, &pkg).map(|()| pkg));
++                    match r {
++                        Ok(pkg) => done.lock().unwrap().push((key, pkg)),
++                        Err(e) => {
++                            cpu_error.lock().unwrap().get_or_insert(e);
++                        }
++                    }
++                }
++            });
++        }
++        let tx = tx;
++        let r = pool::map(&indexes, fetch_jobs, |&i| {
++            let (integrity, url) = &unique[i];
++            match store.fetch_or_buffer(integrity, url, buffer_max)? {
++                crate::store::Fetched::Stored(pkg) => {
++                    let key = integrity.store_key();
++                    place_new(&key, &pkg)?;
++                    done.lock().unwrap().push((key, pkg));
++                }
++                crate::store::Fetched::Buffer(buf) => {
++                    tx.send((i, buf)).map_err(|_| "unpack workers stopped".to_string())?;
++                }
++            }
++            Ok::<_, String>(())
++        });
++        drop(tx);
++        r
++    });
++    net_result?;
++    if let Some(e) = cpu_error.into_inner().unwrap() {
++        return Err(e);
++    }
++    let stored = done.into_inner().unwrap();
+     if timing {
+         use std::sync::atomic::Ordering::Relaxed;
+         eprintln!(
+diff --git a/src/store.rs b/src/store.rs
+index 3980301..c2f0606 100644
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -23,6 +23,11 @@ pub struct Store {
+     umask: u32,
+ }
+ 
++pub enum Fetched {
++    Stored(StoredPackage),
++    Buffer(Vec<u8>),
++}
++
+ pub struct StoredPackage {
+     pub dir: PathBuf,
+     pub files: Vec<ExtractedFile>,
+@@ -70,6 +75,15 @@ impl Store {
+     /// needed. A stored entry whose files no longer match its index (edited
+     /// through a hard link, for example) is discarded and fetched again.
+     pub fn ensure(&self, integrity: &Integrity, url: &str) -> Result<StoredPackage, String> {
++        if let Some(pkg) = self.lookup(integrity)? {
++            return Ok(pkg);
++        }
++        self.fetch_and_store(integrity, url)
++    }
++
++    /// Returns the stored package if a valid entry exists (a damaged one is
++    /// discarded first, as `ensure` does).
++    pub fn lookup(&self, integrity: &Integrity) -> Result<Option<StoredPackage>, String> {
+         let dir = self.entry_dir(integrity);
+         // The entry this process inspected, by inode, so a concurrent
+         // process's fresh replacement is never discarded by mistake.
+@@ -80,11 +94,11 @@ impl Store {
+                 // Only entries that were ever hard-linked can have been
+                 // changed through node_modules; clones are copy-on-write.
+                 Some(files) if !dir.join("linked").exists() || verify(&dir.join("package"), &files) => {
+-                    return Ok(StoredPackage {
++                    return Ok(Some(StoredPackage {
+                         dir: dir.join("package"),
+                         files: files.into_iter().map(|f| f.file).collect(),
+                         downloaded: false,
+-                    });
++                    }));
+                 }
+                 // Changed or unreadable: move it aside atomically (another
+                 // process may be linking from it) and fetch it again.
+@@ -103,15 +117,69 @@ impl Store {
+                         && verify(&dir.join("package"), &files)
+                     {
+                         // Replaced by another process meanwhile, and good.
+-                        return Ok(StoredPackage {
++                        return Ok(Some(StoredPackage {
+                             dir: dir.join("package"),
+                             files: files.into_iter().map(|f| f.file).collect(),
+                             downloaded: false,
+-                        });
++                        }));
+                     }
+                 }
+             }
+         }
++        Ok(None)
++    }
++
++    /// For the split pipeline: a tarball no larger than `buffer_max` bytes
++    /// is read whole into memory and returned, to be unpacked by a CPU
++    /// worker with `store_buffer`; a larger one is streamed and unpacked
++    /// here, on the download thread.
++    pub fn fetch_or_buffer(&self, integrity: &Integrity, url: &str, buffer_max: u64) -> Result<Fetched, String> {
++        if let Some(pkg) = self.lookup(integrity)? {
++            return Ok(Fetched::Stored(pkg));
++        }
++        fetch::check_registry_url(url)?;
++        let opened = fetch::open_sized(url);
++        if let Ok((body, Some(len))) = opened {
++            if len <= buffer_max {
++                let mut buf = Vec::with_capacity(len as usize);
++                if io::Read::read_to_end(&mut io::Read::take(body, buffer_max + 1), &mut buf).is_ok()
++                    && buf.len() as u64 == len
++                {
++                    return Ok(Fetched::Buffer(buf));
++                }
++            } else {
++                match self.unpack(integrity, url, body) {
++                    Ok((dir, files)) => {
++                        return Ok(Fetched::Stored(StoredPackage {
++                            dir,
++                            files,
++                            downloaded: true,
++                        }));
++                    }
++                    Err(Failure::Fatal(e)) => return Err(e),
++                    Err(Failure::Retry(_)) => {}
++                }
++            }
++        }
++        // Any failure above: the ordinary path with its retries.
++        self.fetch_and_store(integrity, url).map(Fetched::Stored)
++    }
++
++    /// Verifies and unpacks a tarball that was read into memory; falls back
++    /// to downloading again (with retries) if unpacking fails.
++    pub fn store_buffer(&self, integrity: &Integrity, url: &str, buf: Vec<u8>) -> Result<StoredPackage, String> {
++        match self.unpack(integrity, url, &buf[..]) {
++            Ok((dir, files)) => Ok(StoredPackage {
++                dir,
++                files,
++                downloaded: true,
++            }),
++            Err(Failure::Fatal(e)) => Err(e),
++            Err(Failure::Retry(_)) => self.fetch_and_store(integrity, url),
++        }
++    }
++
++    fn fetch_and_store(&self, integrity: &Integrity, url: &str) -> Result<StoredPackage, String> {
+         fetch::check_registry_url(url)?;
+         let mut last = String::new();
+         for attempt in 0..3 {
+@@ -137,6 +205,14 @@ impl Store {
+     /// private temporary folder, which becomes the store entry only after the
+     /// whole tarball matched the lockfile's integrity.
+     fn download(&self, integrity: &Integrity, url: &str) -> Result<(PathBuf, Vec<ExtractedFile>), Failure> {
++        let body = fetch::open(url).map_err(|e| match e.status {
++            Some(s) if s != 408 && s != 429 && s < 500 => Failure::Fatal(e.message),
++            _ => Failure::Retry(e.message),
++        })?;
++        self.unpack(integrity, url, body)
++    }
++
++    fn unpack(&self, integrity: &Integrity, url: &str, body: impl io::Read) -> Result<(PathBuf, Vec<ExtractedFile>), Failure> {
+         let io_err = |e: io::Error| Failure::Retry(format!("{url}: {e}"));
+         let final_dir = self.entry_dir(integrity);
+         let tmp_root = self.root.join("tmp");
+@@ -159,10 +235,6 @@ impl Store {
+         )
+         .map_err(io_err)?;
+         let t0 = std::time::Instant::now();
+-        let body = fetch::open(url).map_err(|e| match e.status {
+-            Some(s) if s != 408 && s != 429 && s < 500 => Failure::Fatal(e.message),
+-            _ => Failure::Retry(e.message),
+-        })?;
+         let mut hashing = HashingReader {
+             inner: io::BufReader::with_capacity(256 * 1024, body),
+             hasher: Some(integrity.hasher()),
+-- 
+2.43.0
+

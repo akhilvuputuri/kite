@@ -1,0 +1,113 @@
+From 5ce25fbcc916ed44e050e676f4f57844a18eb81c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 12:53:27 +0000
+Subject: [PATCH 2/3] idea 3 follow-up: reuse per-thread input and output
+ buffers (<= 4 MiB)
+
+---
+ src/extract.rs | 16 +++++++++++++---
+ src/gunzip.rs  | 19 +++++++++++++++++--
+ src/store.rs   | 10 ++++++++--
+ 3 files changed, 38 insertions(+), 7 deletions(-)
+
+diff --git a/src/extract.rs b/src/extract.rs
+index cf69d1e..addd10f 100644
+--- a/src/extract.rs
++++ b/src/extract.rs
+@@ -78,9 +78,19 @@ pub fn extract_stream<R: Read>(input: &mut R, dest: &Path, umask: u32) -> io::Re
+ /// Unpacks a whole gzipped tarball held in memory: one-shot gunzip into a
+ /// buffer, then each file is written from that buffer in one `write`.
+ pub fn extract_buffer(tgz: &[u8], dest: &Path, umask: u32) -> io::Result<Vec<ExtractedFile>> {
+-    let tar_bytes = crate::gunzip::gunzip(tgz)?;
+-    let mut archive = tar::Archive::new(io::Cursor::new(&tar_bytes[..]));
+-    extract_entries(archive.entries_with_seek()?, dest, umask, Some(&tar_bytes))
++    thread_local! {
++        static TAR: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
++    }
++    TAR.with_borrow_mut(|tar_bytes| {
++        let r = crate::gunzip::gunzip_into(tgz, tar_bytes).and_then(|()| {
++            let mut archive = tar::Archive::new(io::Cursor::new(&tar_bytes[..]));
++            extract_entries(archive.entries_with_seek()?, dest, umask, Some(tar_bytes))
++        });
++        if tar_bytes.capacity() > crate::gunzip::KEEP {
++            *tar_bytes = Vec::new();
++        }
++        r
++    })
+ }
+ 
+ fn extract_archive<R: Read>(archive: &mut tar::Archive<R>, dest: &Path, umask: u32) -> io::Result<Vec<ExtractedFile>> {
+diff --git a/src/gunzip.rs b/src/gunzip.rs
+index d91fa59..ca4de08 100644
+--- a/src/gunzip.rs
++++ b/src/gunzip.rs
+@@ -30,7 +30,19 @@ impl Drop for Decompressor {
+     }
+ }
+ 
++/// Buffers up to this size are kept per thread and reused, so small and
++/// medium tarballs do not page-fault a fresh allocation every time.
++pub const KEEP: usize = 4 << 20;
++
+ pub fn gunzip(data: &[u8]) -> io::Result<Vec<u8>> {
++    let mut out = Vec::new();
++    gunzip_into(data, &mut out)?;
++    Ok(out)
++}
++
++/// Gunzips `data` into `out` (cleared first, capacity reused).
++pub fn gunzip_into(data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
++    out.clear();
+     // SAFETY: plain allocation; checked for null below.
+     let d = Decompressor(unsafe { libdeflate_alloc_decompressor() });
+     if d.0.is_null() {
+@@ -41,13 +53,16 @@ pub fn gunzip(data: &[u8]) -> io::Result<Vec<u8>> {
+     } else {
+         0
+     };
+-    let mut out: Vec<u8> = Vec::with_capacity(hint.clamp(4096, 1 << 30));
++    let want = hint.clamp(4096, 1 << 30);
++    if out.capacity() < want {
++        out.reserve_exact(want);
++    }
+     let mut input = data;
+     let mut first = true;
+     loop {
+         if !first {
+             match input.first() {
+-                None | Some(0) => return Ok(out),
++                None | Some(0) => return Ok(()),
+                 Some(_) => {}
+             }
+         }
+diff --git a/src/store.rs b/src/store.rs
+index 3f1a868..892bbce 100644
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -165,7 +165,11 @@ impl Store {
+         })?;
+         // The whole tarball is read into memory, checked against the
+         // lockfile integrity, and only then unpacked.
+-        let mut tgz = Vec::new();
++        thread_local! {
++            static TGZ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
++        }
++        let mut tgz = TGZ.take();
++        tgz.clear();
+         io::Read::read_to_end(&mut io::BufReader::with_capacity(256 * 1024, body), &mut tgz).map_err(io_err)?;
+         let mut hasher = integrity.hasher();
+         hasher.update(&tgz);
+@@ -179,7 +183,9 @@ impl Store {
+             )));
+         }
+         let files = extract::extract_buffer(&tgz, &package, self.umask).map_err(io_err)?;
+-        drop(tgz);
++        if tgz.capacity() <= crate::gunzip::KEEP {
++            TGZ.set(tgz);
++        }
+         let mut index = Vec::new();
+         for file in &files {
+             let meta = fs::symlink_metadata(package.join(&file.path)).map_err(io_err)?;
+-- 
+2.43.0
+

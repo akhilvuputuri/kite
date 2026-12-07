@@ -1,0 +1,92 @@
+diff --git a/src/install.rs b/src/install.rs
+index edf5811..9cdce01 100644
+--- a/src/install.rs
++++ b/src/install.rs
+@@ -229,6 +229,7 @@ pub enum Mode {
+ }
+ 
+ pub fn ci(opts: &CiOptions) -> Result<(), String> {
++    let _ = crate::resolve::CACHE_DIR.set(opts.store.clone());
+     reify(opts, Mode::Clean, None)
+ }
+ 
+diff --git a/src/resolve/mod.rs b/src/resolve/mod.rs
+index 9f6029b..0fc659d 100644
+--- a/src/resolve/mod.rs
++++ b/src/resolve/mod.rs
+@@ -39,12 +39,66 @@ pub struct ResolveOptions {
+ pub fn node_version() -> Option<Version> {
+     static NODE: std::sync::OnceLock<Option<Version>> = std::sync::OnceLock::new();
+     NODE.get_or_init(|| {
++        let cached = node_cache();
++        if let Some((path, identity)) = &cached
++            && let Ok(text) = fs::read_to_string(path)
++            && let Some((id, version)) = text.split_once('\n')
++            && id == identity
++        {
++            return Version::parse(version.trim());
++        }
+         let out = std::process::Command::new("node").arg("--version").output().ok()?;
+-        Version::parse(String::from_utf8_lossy(&out.stdout).trim())
++        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
++        let version = Version::parse(&text);
++        if let (Some((path, identity)), Some(_)) = (&cached, &version) {
++            let _ = fs::create_dir_all(path.parent().unwrap());
++            let _ = crate::json::write_atomic(path, format!("{identity}\n{text}\n").as_bytes());
++        }
++        version
+     })
+     .clone()
+ }
+ 
++/// Where Kite caches `node --version`, set from the store before installing.
++pub static CACHE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
++
++/// The cache file and the identity of the `node` that PATH finds: its real
++/// path, device, inode, size, mtime and ctime (a replaced binary always
++/// gets a new ctime). Only a real binary named `node` is cached: version
++/// managers' shims (volta-shim, asdf scripts) pick a version per project.
++fn node_cache() -> Option<(std::path::PathBuf, String)> {
++    use std::io::Read;
++    use std::os::unix::fs::MetadataExt;
++    let dir = CACHE_DIR.get()?;
++    let path = std::env::var_os("PATH")?;
++    let found = std::env::split_paths(&path).map(|d| d.join("node")).find(|c| {
++        fs::metadata(c).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
++    })?;
++    let real = fs::canonicalize(&found).ok()?;
++    if real.file_name()? != "node" {
++        return None;
++    }
++    let mut magic = [0u8; 4];
++    fs::File::open(&real).ok()?.read_exact(&mut magic).ok()?;
++    let native = magic == *b"\x7fELF" || magic == [0xcf, 0xfa, 0xed, 0xfe] || magic == [0xca, 0xfe, 0xba, 0xbe];
++    if !native {
++        return None;
++    }
++    let m = fs::metadata(&real).ok()?;
++    let identity = format!(
++        "{} {} {} {} {}.{} {}.{}",
++        real.display(),
++        m.dev(),
++        m.ino(),
++        m.len(),
++        m.mtime(),
++        m.mtime_nsec(),
++        m.ctime(),
++        m.ctime_nsec()
++    );
++    Some((dir.join("node-version"), identity))
++}
++
+ /// Normalises `--before` to the registry's `time` format so the strings
+ /// compare chronologically.
+ fn normalize_before(before: &str) -> Result<String, String> {
+@@ -169,6 +223,7 @@ pub fn hidden_lockfile_current(project: &std::path::Path, hidden: &std::path::Pa
+ }
+ 
+ pub fn run(opts: ResolveOptions) -> Result<(), String> {
++    let _ = CACHE_DIR.set(opts.ci.store.clone());
+     // Fail on configuration errors before package.json or the lockfile change.
+     install::network_concurrency()?;
+     let dir = opts.ci.dir.clone();

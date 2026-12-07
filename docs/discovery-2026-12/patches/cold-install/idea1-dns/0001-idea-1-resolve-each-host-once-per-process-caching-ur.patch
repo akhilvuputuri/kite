@@ -1,0 +1,120 @@
+From 5a38d4ccce98593896332c4472c4630f2b9ffa86 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 12:22:02 +0000
+Subject: [PATCH] idea 1: resolve each host once per process (caching ureq
+ resolver, prewarm)
+
+---
+ src/fetch.rs   | 63 +++++++++++++++++++++++++++++++++++++++++++++++---
+ src/install.rs |  3 +++
+ 2 files changed, 63 insertions(+), 3 deletions(-)
+
+diff --git a/src/fetch.rs b/src/fetch.rs
+index c945593..94c1775 100644
+--- a/src/fetch.rs
++++ b/src/fetch.rs
+@@ -5,7 +5,14 @@ use std::sync::OnceLock;
+ use std::thread;
+ use std::time::Duration;
+ 
++use std::collections::HashMap;
++use std::sync::{Arc, Mutex};
++
+ use ureq::Agent;
++use ureq::config::Config;
++use ureq::http::Uri;
++use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
++use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+ 
+ pub const REGISTRY: &str = "https://registry.npmjs.org/";
+ const MAX_BODY: u64 = 1 << 30;
+@@ -14,7 +21,7 @@ const ATTEMPTS: u32 = 3;
+ fn agent() -> &'static Agent {
+     static AGENT: OnceLock<Agent> = OnceLock::new();
+     AGENT.get_or_init(|| {
+-        Agent::config_builder()
++        let config = Agent::config_builder()
+             .http_status_as_error(false)
+             .timeout_connect(Some(Duration::from_secs(30)))
+             .timeout_recv_body(Some(Duration::from_secs(300)))
+@@ -24,11 +31,61 @@ fn agent() -> &'static Agent {
+             .max_idle_connections(256)
+             .max_idle_connections_per_host(128)
+             .tls_config(bench_tls())
+-            .build()
+-            .into()
++            .build();
++        Agent::with_parts(config, DefaultConnector::default(), SharedResolver)
+     })
+ }
+ 
++/// Resolves each host once per process. ureq asks its resolver before every
++/// request, even when a pooled connection is then reused, so without a cache
++/// every download calls `getaddrinfo`. Concurrent first lookups of one host
++/// wait for a single resolution instead of all querying the resolver.
++#[derive(Debug, Default)]
++struct CachingResolver {
++    inner: DefaultResolver,
++    hosts: Mutex<HashMap<String, Arc<Mutex<Option<ResolvedSocketAddrs>>>>>,
++}
++
++static RESOLVER: OnceLock<CachingResolver> = OnceLock::new();
++
++#[derive(Debug)]
++struct SharedResolver;
++
++impl Resolver for SharedResolver {
++    fn resolve(&self, uri: &Uri, config: &Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
++        RESOLVER.get_or_init(CachingResolver::default).resolve(uri, config, timeout)
++    }
++}
++
++impl CachingResolver {
++    fn resolve(&self, uri: &Uri, config: &Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
++        let key = format!(
++            "{}://{}",
++            uri.scheme_str().unwrap_or(""),
++            uri.authority().map(|a| a.as_str()).unwrap_or("")
++        );
++        let slot = self.hosts.lock().unwrap().entry(key).or_default().clone();
++        let mut cached = slot.lock().unwrap();
++        if let Some(addrs) = cached.as_ref() {
++            return Ok(addrs.clone());
++        }
++        // Failures are not cached: the next request tries again.
++        let addrs = self.inner.resolve(uri, config, timeout)?;
++        *cached = Some(addrs.clone());
++        Ok(addrs)
++    }
++}
++
++/// Starts resolving the registry host in the background so the lookup
++/// overlaps reading the lockfile (Bun does the same).
++pub fn prewarm_dns() {
++    thread::spawn(|| {
++        let config = agent().config().clone();
++        let uri: Uri = REGISTRY.parse().expect("registry URL");
++        let _ = SharedResolver.resolve(&uri, &config, NextTimeout::default());
++    });
++}
++
+ #[derive(Debug)]
+ pub struct HttpError {
+     pub message: String,
+diff --git a/src/install.rs b/src/install.rs
+index edf5811..c8265c7 100644
+--- a/src/install.rs
++++ b/src/install.rs
+@@ -588,6 +588,9 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+         }
+         integrity_of.insert(i, integrity);
+     }
++    if !unique.is_empty() {
++        crate::fetch::prewarm_dns();
++    }
+     // npm ci empties the root node_modules (keeping the folder itself)
+     // once the lockfile is validated. Link targets' node_modules are not
+     // emptied; their packages are replaced one by one.
+-- 
+2.43.0
+

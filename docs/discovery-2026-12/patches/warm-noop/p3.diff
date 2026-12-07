@@ -1,0 +1,63 @@
+diff --git a/src/store.rs b/src/store.rs
+index 3980301..0e13372 100644
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -299,8 +299,20 @@ struct IndexedFile {
+ }
+ 
+ /// Every file is still the one that was unpacked: same type, mode, size
+-/// and modification time.
++/// and modification time. On Linux each file is looked up relative to an
++/// open descriptor of the package folder (`fstatat`), so the kernel walks
++/// only the path inside the package, not the whole absolute store path.
+ fn verify(package: &Path, files: &[IndexedFile]) -> bool {
++    // Measurement-only knob: the unsafe lower bound (no validation at all).
++    if std::env::var_os("KITE_NO_VERIFY_UNSAFE").is_some() {
++        return true;
++    }
++    #[cfg(target_os = "linux")]
++    {
++        if std::env::var_os("KITE_VERIFY_PATHS").is_none() {
++            return verify_at(package, files);
++        }
++    }
+     files
+         .iter()
+         .all(|f| match fs::symlink_metadata(package.join(&f.file.path)) {
+@@ -314,6 +326,36 @@ fn verify(package: &Path, files: &[IndexedFile]) -> bool {
+         })
+ }
+ 
++#[cfg(target_os = "linux")]
++fn verify_at(package: &Path, files: &[IndexedFile]) -> bool {
++    use std::os::unix::ffi::OsStrExt;
++    let Ok(c) = std::ffi::CString::new(package.as_os_str().as_bytes()) else {
++        return false;
++    };
++    // SAFETY: c is a valid NUL-terminated path.
++    let fd = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) };
++    if fd < 0 {
++        return false;
++    }
++    let mut buf: Vec<u8> = Vec::with_capacity(256);
++    let ok = files.iter().all(|f| {
++        buf.clear();
++        buf.extend_from_slice(f.file.path.as_bytes());
++        buf.push(0);
++        // SAFETY: zeroed stat is a valid out-parameter; fd is open; buf is NUL-terminated.
++        let mut st: libc::stat = unsafe { std::mem::zeroed() };
++        let rc = unsafe { libc::fstatat(fd, buf.as_ptr() as *const libc::c_char, &mut st, libc::AT_SYMLINK_NOFOLLOW) };
++        rc == 0
++            && st.st_mode & libc::S_IFMT == libc::S_IFREG
++            && st.st_mode & 0o7777 == f.file.mode
++            && st.st_size as u64 == f.size
++            && mtime_matches((st.st_mtime, st.st_mtime_nsec), f.mtime)
++    });
++    // SAFETY: fd is owned here.
++    unsafe { libc::close(fd) };
++    ok
++}
++
+ /// Docker image layers may keep modification times only to the second, so a
+ /// store carried into the next build step has its nanoseconds zeroed. An edit
+ /// through a node_modules hard link sets a new time, which still differs.

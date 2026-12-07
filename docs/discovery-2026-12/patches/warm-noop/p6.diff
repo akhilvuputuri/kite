@@ -1,0 +1,23 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 9c1abd2..4cffde7 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -16,6 +16,7 @@ path = "src/main.rs"
+ base64 = "0.22"
+ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+ libc = "0.2"
++mimalloc = { version = "0.1", default-features = false }
+ oxc = { version = "0.158.0", default-features = false, features = ["ast_visit", "codegen", "semantic", "transformer"] }
+ serde = "1"
+ serde_json = { version = "1", features = ["preserve_order"] }
+diff --git a/src/main.rs b/src/main.rs
+index 54ad127..a09fb29 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,3 +1,6 @@
++#[global_allocator]
++static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
++
+ mod bins;
+ mod build;
+ mod collate;

@@ -1,0 +1,67 @@
+From e333a011c212f0483522666111b3294902fa71c9 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 12:54:17 +0000
+Subject: [PATCH 4/4] P1b: copy/clone keep the store file's mtime (as a hard
+ link does) so layer differs skip unchanged files
+
+---
+ src/link.rs | 33 ++++++++++++++++++++-------------
+ 1 file changed, 20 insertions(+), 13 deletions(-)
+
+diff --git a/src/link.rs b/src/link.rs
+index 97a6a35..86f80a9 100644
+--- a/src/link.rs
++++ b/src/link.rs
+@@ -82,29 +82,36 @@ pub fn materialize(
+ }
+ 
+ fn copy_file(source: &Path, target: &Path, mode: u32, clone: bool) -> io::Result<()> {
++    use std::os::unix::fs::OpenOptionsExt;
+     if fs::symlink_metadata(target).is_ok() {
+         fs::remove_file(target)?;
+     }
++    let mut from = fs::File::open(source)?;
++    let modified = from.metadata()?.modified()?;
++    let mut to = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(target)?;
++    let mut cloned = false;
+     #[cfg(target_os = "linux")]
+     if clone && !CLONE_FAILED.load(Ordering::Relaxed) {
+         use std::os::unix::io::AsRawFd;
+-        let from = fs::File::open(source)?;
+-        let to = fs::OpenOptions::new().write(true).create_new(true).open(target)?;
+         // SAFETY: FICLONE takes the source descriptor as its argument.
+-        let rc = unsafe { libc::ioctl(to.as_raw_fd(), libc::FICLONE, from.as_raw_fd()) };
+-        if rc == 0 {
+-            return fs::set_permissions(target, fs::Permissions::from_mode(mode));
++        if unsafe { libc::ioctl(to.as_raw_fd(), libc::FICLONE, from.as_raw_fd()) } == 0 {
++            cloned = true;
++        } else {
++            CLONE_FAILED.store(true, Ordering::Relaxed);
++            notice_once("this filesystem cannot clone files (KITE_LINK_MODE=clone), so files are copied");
+         }
+-        CLONE_FAILED.store(true, Ordering::Relaxed);
+-        notice_once("this filesystem cannot clone files (KITE_LINK_MODE=clone), so files are copied");
+-        drop(to);
+-        fs::remove_file(target)?;
+     }
+     let _ = clone;
+-    // std::fs::copy uses copy_file_range, which shares extents on
+-    // filesystems that support it (XFS, btrfs) and copies elsewhere.
+-    fs::copy(source, target)?;
+-    fs::set_permissions(target, fs::Permissions::from_mode(mode))
++    if !cloned {
++        // io::copy between files uses copy_file_range, which shares extents
++        // where the filesystem supports it (XFS, btrfs) and copies elsewhere.
++        io::copy(&mut from, &mut to)?;
++    }
++    to.set_permissions(fs::Permissions::from_mode(mode))?;
++    // Keep the store file's modification time, as a hard link does. Image
++    // layer differs (Docker's containerd image store) then see the file as
++    // unchanged from the layer below and leave it out of the new layer.
++    to.set_times(fs::FileTimes::new().set_modified(modified))
+ }
+ 
+ static CLONE_FAILED: AtomicBool = AtomicBool::new(false);
+-- 
+2.43.0
+

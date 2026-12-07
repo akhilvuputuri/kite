@@ -1,0 +1,321 @@
+From d584b7db757a3b3806d19ce275ee442c20143c4f Mon Sep 17 00:00:00 2001
+From: proto <a@b>
+Date: Mon, 7 Dec 2026 12:32:48 +0000
+Subject: [PATCH 2/6] P2: hand-written shallow scanner for the packument index
+ (falls back to serde)
+
+---
+ Cargo.lock               |   1 +
+ Cargo.toml               |   1 +
+ src/resolve/packument.rs | 267 +++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 269 insertions(+)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 30675c9..c2143c9 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -463,6 +463,7 @@ dependencies = [
+  "flate2",
+  "indexmap",
+  "libc",
++ "memchr",
+  "oxc",
+  "serde",
+  "serde_json",
+diff --git a/Cargo.toml b/Cargo.toml
+index 03df67a..e92dfab 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -16,6 +16,7 @@ path = "src/main.rs"
+ base64 = "0.22"
+ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+ libc = "0.2"
++memchr = "2"
+ oxc = { version = "0.158.0", default-features = false, features = ["ast_visit", "codegen", "semantic", "transformer"] }
+ indexmap = "2"
+ serde = { version = "1", features = ["derive"] }
+diff --git a/src/resolve/packument.rs b/src/resolve/packument.rs
+index 04c6c3d..8dcbc2f 100644
+--- a/src/resolve/packument.rs
++++ b/src/resolve/packument.rs
+@@ -93,6 +93,21 @@ fn string_map(raw: Option<&str>) -> HashMap<String, String> {
+ 
+ impl Packument {
+     pub fn parse(body: Vec<u8>) -> Result<Packument, serde_json::Error> {
++        if let Some(index) = scan::index(&body) {
++            let mut versions = IndexMap::with_capacity(index.versions.len());
++            for (k, r) in index.versions {
++                versions.insert(k, r);
++            }
++            let dist_tags = string_map(index.dist_tags.and_then(|r| std::str::from_utf8(&body[r]).ok()));
++            return Ok(Packument {
++                name: index.name,
++                dist_tags,
++                versions,
++                time: index.time,
++                body,
++                times: OnceLock::new(),
++            });
++        }
+         let (name, dist_tags, versions, time) = {
+             let doc: Doc = serde_json::from_slice(&body)?;
+             let mut versions = IndexMap::new();
+@@ -152,3 +167,255 @@ impl Packument {
+         )
+     }
+ }
++
++/// A shallow scanner: walks the top-level object and the `versions` object,
++/// skipping every other value without building anything. Returns None on
++/// anything unexpected so the caller can fall back to the serde path.
++mod scan {
++    use std::ops::Range;
++
++    pub struct Index {
++        pub name: Option<String>,
++        pub dist_tags: Option<Range<usize>>,
++        pub versions: Vec<(String, Range<usize>)>,
++        pub time: Option<Range<usize>>,
++    }
++
++    struct S<'a> {
++        b: &'a [u8],
++        i: usize,
++    }
++
++    impl<'a> S<'a> {
++        fn ws(&mut self) {
++            while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t') {
++                self.i += 1;
++            }
++        }
++        fn peek(&self) -> Option<u8> {
++            self.b.get(self.i).copied()
++        }
++        fn eat(&mut self, c: u8) -> Option<()> {
++            self.ws();
++            (self.peek()? == c).then(|| self.i += 1)
++        }
++        /// At an opening quote: returns the content range and whether it has escapes.
++        fn string(&mut self) -> Option<(Range<usize>, bool)> {
++            if self.peek()? != b'"' {
++                return None;
++            }
++            let start = self.i + 1;
++            let mut j = start;
++            let mut esc = false;
++            loop {
++                let k = memchr::memchr2(b'"', b'\\', &self.b[j..])? + j;
++                if self.b[k] == b'\\' {
++                    esc = true;
++                    j = k + 2;
++                    continue;
++                }
++                self.i = k + 1;
++                return Some((start..k, esc));
++            }
++        }
++        fn key(&mut self) -> Option<String> {
++            self.ws();
++            let (r, esc) = self.string()?;
++            if esc {
++                serde_json::from_slice(&self.b[r.start - 1..r.end + 1]).ok()
++            } else {
++                std::str::from_utf8(&self.b[r]).ok().map(str::to_string)
++            }
++        }
++        /// Skips one value, returning its byte range.
++        fn value(&mut self) -> Option<Range<usize>> {
++            self.ws();
++            let start = self.i;
++            match self.peek()? {
++                b'"' => {
++                    self.string()?;
++                }
++                b'{' | b'[' => {
++                    let mut depth = 0usize;
++                    loop {
++                        match *self.b.get(self.i)? {
++                            b'"' => {
++                                self.string()?;
++                                continue;
++                            }
++                            b'{' | b'[' => depth += 1,
++                            b'}' | b']' => {
++                                depth -= 1;
++                                if depth == 0 {
++                                    self.i += 1;
++                                    break;
++                                }
++                            }
++                            _ => {}
++                        }
++                        self.i += 1;
++                    }
++                }
++                _ => {
++                    while self.i < self.b.len() && !matches!(self.b[self.i], b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t') {
++                        self.i += 1;
++                    }
++                    if self.i == start {
++                        return None;
++                    }
++                }
++            }
++            Some(start..self.i)
++        }
++        /// Iterates the members of an object, calling `f(key, self)`; `f` must consume the value.
++        fn object(&mut self, mut f: impl FnMut(String, &mut Self) -> Option<()>) -> Option<()> {
++            self.eat(b'{')?;
++            self.ws();
++            if self.peek()? == b'}' {
++                self.i += 1;
++                return Some(());
++            }
++            loop {
++                let k = self.key()?;
++                self.eat(b':')?;
++                f(k, self)?;
++                self.ws();
++                match self.peek()? {
++                    b',' => self.i += 1,
++                    b'}' => {
++                        self.i += 1;
++                        return Some(());
++                    }
++                    _ => return None,
++                }
++            }
++        }
++    }
++
++    pub fn index(b: &[u8]) -> Option<Index> {
++        let mut s = S { b, i: 0 };
++        let mut ix = Index { name: None, dist_tags: None, versions: Vec::new(), time: None };
++        s.object(|k, s| {
++            match k.as_str() {
++                "name" => {
++                    let r = s.value()?;
++                    ix.name = serde_json::from_slice::<String>(&s.b[r]).ok();
++                }
++                "dist-tags" => ix.dist_tags = Some(s.value()?),
++                "time" => ix.time = Some(s.value()?),
++                "versions" => {
++                    s.ws();
++                    if s.peek()? == b'{' {
++                        // Duplicate keys: last value wins (handled by the caller's IndexMap).
++                        ix.versions.clear();
++                        s.object(|v, s| {
++                            let r = s.value()?;
++                            ix.versions.push((v, r));
++                            Some(())
++                        })?;
++                    } else {
++                        s.value()?;
++                    }
++                }
++                _ => {
++                    s.value()?;
++                }
++            }
++            Some(())
++        })?;
++        s.ws();
++        (s.i == b.len()).then_some(ix)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn serde_index(body: &[u8]) -> (Option<String>, Vec<(String, Range<usize>)>, Option<Range<usize>>) {
++        let doc: Doc = serde_json::from_slice(body).unwrap();
++        let mut m = IndexMap::new();
++        for (k, v) in doc.versions.map(|v| v.0).unwrap_or_default() {
++            m.insert(k.into_owned(), span(body, v));
++        }
++        (doc.name.map(Cow::into_owned), m.into_iter().collect(), doc.time.map(|t| span(body, t)))
++    }
++
++    #[test]
++    fn scan_matches_serde_small() {
++        let body = br#"{"_id":"x","name":"xA","dist-tags":{"latest":"1.0.0"},"versions":{"1.0.0":{"a":[1,{"b":"}"}]},"2.0.0-b":{"c":"\\\""},"1.0.0":{"d":true}},"time":{"1.0.0":"2020"},"readme":"{[\"]"}"#;
++        let ix = scan::index(body).unwrap();
++        let mut m = IndexMap::new();
++        for (k, r) in ix.versions {
++            m.insert(k, r);
++        }
++        let (name, versions, time) = serde_index(body);
++        assert_eq!(ix.name, name);
++        assert_eq!(m.into_iter().collect::<Vec<_>>(), versions);
++        assert_eq!(ix.time, time);
++    }
++
++    /// KITE_SCAN_DIR=<store>/packuments cargo test scan_matches_serde_dir -- --ignored
++    #[test]
++    #[ignore]
++    fn scan_matches_serde_dir() {
++        let dir = std::env::var("KITE_SCAN_DIR").unwrap();
++        let mut n = 0;
++        for e in std::fs::read_dir(dir).unwrap().flatten() {
++            if !e.file_name().to_string_lossy().ends_with(".json") {
++                continue;
++            }
++            let body = std::fs::read(e.path()).unwrap();
++            let ix = scan::index(&body).unwrap_or_else(|| panic!("scan failed: {:?}", e.path()));
++            let mut m = IndexMap::new();
++            for (k, r) in ix.versions {
++                m.insert(k, r);
++            }
++            let (name, versions, time) = serde_index(&body);
++            assert_eq!(ix.name, name, "{:?}", e.path());
++            assert_eq!(m.into_iter().collect::<Vec<_>>(), versions, "{:?}", e.path());
++            assert_eq!(ix.time, time, "{:?}", e.path());
++            n += 1;
++        }
++        eprintln!("checked {n} packuments");
++    }
++
++    /// KITE_SCAN_DIR=<dir> cargo test --release parse_bench -- --ignored --nocapture
++    #[test]
++    #[ignore]
++    fn parse_bench() {
++        use std::time::Instant;
++        let dir = std::env::var("KITE_SCAN_DIR").unwrap();
++        let bodies: Vec<Vec<u8>> = std::fs::read_dir(dir)
++            .unwrap()
++            .flatten()
++            .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
++            .map(|e| std::fs::read(e.path()).unwrap())
++            .collect();
++        let total: usize = bodies.iter().map(Vec::len).sum();
++        eprintln!("{} documents, {} MB", bodies.len(), total >> 20);
++        for round in 0..3 {
++            let t = Instant::now();
++            let mut n = 0;
++            for b in &bodies {
++                let v: Value = serde_json::from_slice(b).unwrap();
++                n += v.get("versions").and_then(Value::as_object).map_or(0, |m| m.len());
++            }
++            let a = t.elapsed();
++            let t = Instant::now();
++            let mut n2 = 0;
++            for b in &bodies {
++                let doc: Doc = serde_json::from_slice(b).unwrap();
++                n2 += doc.versions.map_or(0, |v| v.0.len());
++            }
++            let c = t.elapsed();
++            let t = Instant::now();
++            let mut n3 = 0;
++            for b in &bodies {
++                n3 += scan::index(b).unwrap().versions.len();
++            }
++            let d = t.elapsed();
++            eprintln!("round {round}: Value {:?}  typed+RawValue {:?}  scan {:?}  ({n} {n2} {n3} versions)", a, c, d);
++        }
++    }
++}
+-- 
+2.43.0
+

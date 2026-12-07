@@ -1,0 +1,84 @@
+From b40c2b9651625c066de0933f339b88202d614ce5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 12:51:38 +0000
+Subject: [PATCH 3/4] P2: on overlayfs, verify every reused store entry instead
+ of writing linked markers (no store writes on warm installs)
+
+---
+ src/link.rs  |  2 +-
+ src/store.rs | 25 +++++++++++++++++++++++--
+ 2 files changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/src/link.rs b/src/link.rs
+index 296116d..97a6a35 100644
+--- a/src/link.rs
++++ b/src/link.rs
+@@ -206,7 +206,7 @@ fn nearest_existing(p: &Path) -> Option<PathBuf> {
+     None
+ }
+ 
+-fn is_overlayfs(p: &Path) -> bool {
++pub fn is_overlayfs(p: &Path) -> bool {
+     use std::os::unix::ffi::OsStrExt;
+     let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
+         return false;
+diff --git a/src/store.rs b/src/store.rs
+index 3980301..fb56360 100644
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -29,6 +29,12 @@ pub struct StoredPackage {
+     pub downloaded: bool,
+ }
+ 
++static ALWAYS_VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++
++fn always_verify() -> bool {
++    ALWAYS_VERIFY.get().copied().unwrap_or(false)
++}
++
+ static COUNTER: AtomicU64 = AtomicU64::new(0);
+ pub static DOWNLOAD_US: AtomicU64 = AtomicU64::new(0);
+ pub static BYTES: AtomicU64 = AtomicU64::new(0);
+@@ -36,6 +42,18 @@ pub static TAMPERED: AtomicU64 = AtomicU64::new(0);
+ 
+ impl Store {
+     pub fn new(root: PathBuf, umask: u32) -> Store {
++        // On overlayfs the store may sit in a lower image layer, where
++        // writing a `linked` marker copies the entry folder up into the new
++        // layer. There every reused entry is verified instead, so no marker
++        // is needed and the store is never written on a warm install.
++        let mut at = Some(root.as_path());
++        while let Some(p) = at {
++            if p.exists() {
++                let _ = ALWAYS_VERIFY.set(crate::link::is_overlayfs(p));
++                break;
++            }
++            at = p.parent();
++        }
+         Store { root, umask }
+     }
+ 
+@@ -79,7 +97,10 @@ impl Store {
+             match read_index(&dir.join("index")) {
+                 // Only entries that were ever hard-linked can have been
+                 // changed through node_modules; clones are copy-on-write.
+-                Some(files) if !dir.join("linked").exists() || verify(&dir.join("package"), &files) => {
++                Some(files)
++                    if (!always_verify() && !dir.join("linked").exists())
++                        || verify(&dir.join("package"), &files) =>
++                {
+                     return Ok(StoredPackage {
+                         dir: dir.join("package"),
+                         files: files.into_iter().map(|f| f.file).collect(),
+@@ -223,7 +244,7 @@ pub fn mark_linked(package_dir: &Path) -> io::Result<()> {
+         .parent()
+         .map(|p| p.join("linked"))
+         .ok_or_else(|| io::Error::other("bad store path"))?;
+-    if !marker.exists() {
++    if !always_verify() && !marker.exists() {
+         fs::write(marker, b"")?;
+     }
+     Ok(())
+-- 
+2.43.0
+

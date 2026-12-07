@@ -1,0 +1,26 @@
+--- /home/user/kite/src/fetch.rs	2026-12-07 09:55:46.097982744 +0000
++++ kite-src/src/fetch.rs	2026-12-07 10:04:45.501741950 +0000
+@@ -23,6 +23,7 @@
+             // Keep one warm connection per download worker.
+             .max_idle_connections(256)
+             .max_idle_connections_per_host(128)
++            .tls_config(bench_tls())
+             .build()
+             .into()
+     })
+@@ -145,3 +146,15 @@
+         ))
+     }
+ }
++
++// BENCHMARK-ONLY PATCH (not in upstream Kite): trust SSL_CERT_FILE so the
++// sandbox's TLS-intercepting proxy CA is accepted.
++fn bench_tls() -> ureq::tls::TlsConfig {
++    use ureq::tls::{PemItem, RootCerts, TlsConfig, parse_pem};
++    let Some(path) = std::env::var_os("SSL_CERT_FILE") else { return TlsConfig::default() };
++    let Ok(pem) = std::fs::read(path) else { return TlsConfig::default() };
++    let certs: Vec<_> = parse_pem(&pem)
++        .filter_map(|i| match i { Ok(PemItem::Certificate(c)) => Some(c.to_owned()), _ => None })
++        .collect();
++    TlsConfig::builder().root_certs(RootCerts::from(certs)).build()
++}

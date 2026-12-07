@@ -1,0 +1,105 @@
+From 0b7c9548a23703c2148d6bf00760379d6ea5f1ed Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 12:48:58 +0000
+Subject: [PATCH 2/4] P3: kite fetch [--omit=...]: fill the store from
+ package-lock.json alone
+
+---
+ src/install.rs | 40 ++++++++++++++++++++++++++++++++++++++++
+ src/main.rs    | 25 +++++++++++++++++++++++++
+ 2 files changed, 65 insertions(+)
+
+diff --git a/src/install.rs b/src/install.rs
+index e00ab92..4160886 100644
+--- a/src/install.rs
++++ b/src/install.rs
+@@ -1183,3 +1183,43 @@ mod incremental_tests {
+         }
+     }
+ }
++
++/// `kite fetch`: fills the store with every package `package-lock.json`
++/// would install on this platform, without package.json or node_modules,
++/// so an image layer that depends on the lockfile alone can hold the store.
++pub fn fetch(dir: &Path, store_root: PathBuf, omit: &Omit, quiet: bool) -> Result<(), String> {
++    let started = Instant::now();
++    let network_concurrency = network_concurrency()?;
++    let lock = Lockfile::read(&dir.join("package-lock.json"))?;
++    lock.root().ok_or("lockfile has no root entry (\"\")")?;
++    let plan = plan(&lock, omit, &Platform::current())?;
++    let mut unique: Vec<(Integrity, String)> = Vec::new();
++    let mut seen: HashSet<String> = HashSet::new();
++    for &i in &plan.install {
++        let e = &lock.entries[i];
++        if e.link || !e.in_node_modules() {
++            continue;
++        }
++        let (Some(resolved), Some(integrity)) = (e.resolved.as_deref(), e.integrity.as_deref()) else {
++            return Err(format!("{}: no resolved URL or integrity in the lockfile", e.path));
++        };
++        crate::fetch::check_registry_url(resolved).map_err(|m| format!("{}: {m}", e.path))?;
++        let integrity = Integrity::parse(integrity).map_err(|m| format!("{}: {m}", e.path))?;
++        if seen.insert(integrity.store_key()) {
++            unique.push((integrity, resolved.to_string()));
++        }
++    }
++    let store = Store::new(store_root, current_umask());
++    let got = pool::map(&unique, network_concurrency, |(integrity, url)| {
++        store.ensure(integrity, url).map(|p| p.downloaded)
++    })?;
++    if !quiet {
++        println!(
++            "kite: {} packages in the store ({} downloaded) in {:.2}s",
++            got.len(),
++            got.iter().filter(|d| **d).count(),
++            started.elapsed().as_secs_f64()
++        );
++    }
++    Ok(())
++}
+diff --git a/src/main.rs b/src/main.rs
+index 54ad127..055d33e 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -29,6 +29,7 @@ kite — install and run JavaScript packages from package-lock.json, and build T
+ 
+ Usage:
+   kite [options] ci [--omit=dev|optional|peer]... [--ignore-scripts]
++  kite [options] fetch [--omit=dev|optional|peer]...   (fill the store from package-lock.json only)
+   kite [options] install [pkg[@spec]...] [-D|-O|-P|--save-peer] [-E] [--lockfile-only]
+   kite [options] uninstall <pkg>... [--lockfile-only]
+   kite [options] update [pkg...] [--lockfile-only]
+@@ -126,6 +127,30 @@ fn real_main() -> Result<u8, String> {
+                 quiet: g.quiet,
+             })
+         }
++        "fetch" => {
++            let mut omit = install::Omit::default();
++            while let Some(arg) = args.next() {
++                if global_option(&mut g, &arg, &mut args)? {
++                    continue;
++                }
++                match arg.split('=').next().unwrap_or("") {
++                    "--omit" => match value(&arg, &mut args)?.as_str() {
++                        "dev" => omit.dev = true,
++                        "optional" => omit.optional = true,
++                        "peer" => omit.peer = true,
++                        other => return Err(format!("--omit={other} is not supported (dev, optional, peer)")),
++                    },
++                    _ => return Err(format!("unknown argument {arg:?} for fetch")),
++                }
++            }
++            install::fetch(
++                &project_dir(&g)?,
++                g.store.clone().unwrap_or_else(store::Store::default_root),
++                &omit,
++                g.quiet,
++            )?;
++            Ok(0)
++        }
+         "ci" | "clean-install" => {
+             let mut omit = install::Omit::default();
+             let mut include = (false, false, false);
+-- 
+2.43.0
+

@@ -1,0 +1,166 @@
+diff --git a/src/link.rs b/src/link.rs
+index 586e0f2..7f77eef 100644
+--- a/src/link.rs
++++ b/src/link.rs
+@@ -36,6 +36,12 @@ pub fn materialize(
+     }
+     let dmode = dir_mode(umask);
+     create_dir(dest, dmode)?;
++    #[cfg(target_os = "linux")]
++    {
++        if !private && !HARDLINK_FAILED.load(Ordering::Relaxed) {
++            return materialize_at(src, files, dest, dmode, before_hard_link);
++        }
++    }
+     let mut made: HashSet<PathBuf> = HashSet::new();
+     made.insert(dest.to_path_buf());
+     let mut marked = false;
+@@ -71,6 +77,131 @@ pub fn materialize(
+     Ok(())
+ }
+ 
++/// An open directory descriptor, closed on drop.
++#[cfg(target_os = "linux")]
++pub struct DirFd(pub libc::c_int);
++
++#[cfg(target_os = "linux")]
++impl DirFd {
++    pub fn open(path: &Path) -> io::Result<DirFd> {
++        use std::os::unix::ffi::OsStrExt;
++        let c = std::ffi::CString::new(path.as_os_str().as_bytes())?;
++        // SAFETY: c is a valid NUL-terminated path.
++        let fd = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) };
++        if fd < 0 { Err(io::Error::last_os_error()) } else { Ok(DirFd(fd)) }
++    }
++}
++
++#[cfg(target_os = "linux")]
++impl Drop for DirFd {
++    fn drop(&mut self) {
++        // SAFETY: the descriptor is owned by this value.
++        unsafe { libc::close(self.0) };
++    }
++}
++
++/// Writes `rel` plus a NUL into `buf` and returns the C string pointer.
++#[cfg(target_os = "linux")]
++pub fn cpath<'a>(buf: &'a mut Vec<u8>, rel: &str) -> *const libc::c_char {
++    buf.clear();
++    buf.extend_from_slice(rel.as_bytes());
++    buf.push(0);
++    buf.as_ptr() as *const libc::c_char
++}
++
++/// Hard-links every file relative to two open directory descriptors (the
++/// store's package folder and the destination package folder), so the
++/// kernel resolves only the path inside the package instead of both whole
++/// absolute paths, and creates folders with `mkdirat`.
++#[cfg(target_os = "linux")]
++fn materialize_at(
++    src: &Path,
++    files: &[ExtractedFile],
++    dest: &Path,
++    dmode: u32,
++    before_hard_link: &dyn Fn() -> io::Result<()>,
++) -> io::Result<()> {
++    if files.is_empty() {
++        return Ok(());
++    }
++    // Without the marker the store could not tell that this entry is
++    // shared, so fall back to private copies.
++    if before_hard_link().is_err() {
++        for file in files {
++            let target = dest.join(&file.path);
++            if let Some(parent) = target.parent() {
++                fs::create_dir_all(parent)?;
++            }
++            copy_file(&src.join(&file.path), &target, file.mode)?;
++        }
++        return Ok(());
++    }
++    let sfd = DirFd::open(src)?;
++    let dfd = DirFd::open(dest)?;
++    let chmod_needed = dmode != 0o777 & !crate::install::current_umask();
++    let mut made: HashSet<&str> = HashSet::new();
++    let mut a = Vec::with_capacity(256);
++    let mut b = Vec::with_capacity(256);
++    for file in files {
++        let rel = file.path.as_str();
++        if let Some((parent, _)) = rel.rsplit_once('/') {
++            mkdirs_at(dfd.0, parent, dmode, chmod_needed, &mut made, dest)?;
++        }
++        if !HARDLINK_FAILED.load(Ordering::Relaxed) {
++            let pa = cpath(&mut a, rel);
++            let pb = cpath(&mut b, rel);
++            // SAFETY: both descriptors are open directories; paths are NUL-terminated.
++            let rc = unsafe { libc::linkat(sfd.0, pa, dfd.0, pb, 0) };
++            if rc == 0 {
++                continue;
++            }
++            let err = io::Error::last_os_error();
++            if err.kind() == io::ErrorKind::AlreadyExists {
++                // SAFETY: as above.
++                unsafe { libc::unlinkat(dfd.0, pb, 0) };
++                // SAFETY: as above.
++                if unsafe { libc::linkat(sfd.0, pa, dfd.0, pb, 0) } == 0 {
++                    continue;
++                }
++            } else {
++                HARDLINK_FAILED.store(true, Ordering::Relaxed);
++            }
++        }
++        copy_file(&src.join(rel), &dest.join(rel), file.mode)?;
++    }
++    Ok(())
++}
++
++#[cfg(target_os = "linux")]
++fn mkdirs_at<'a>(
++    dfd: libc::c_int,
++    dir: &'a str,
++    mode: u32,
++    chmod_needed: bool,
++    made: &mut HashSet<&'a str>,
++    dest: &Path,
++) -> io::Result<()> {
++    if made.contains(dir) {
++        return Ok(());
++    }
++    if let Some((parent, _)) = dir.rsplit_once('/') {
++        mkdirs_at(dfd, parent, mode, chmod_needed, made, dest)?;
++    }
++    let mut buf = Vec::with_capacity(dir.len() + 1);
++    let p = cpath(&mut buf, dir);
++    // SAFETY: dfd is an open directory and p is NUL-terminated.
++    if unsafe { libc::mkdirat(dfd, p, 0o777) } != 0 {
++        let err = io::Error::last_os_error();
++        if err.kind() != io::ErrorKind::AlreadyExists {
++            return Err(err);
++        }
++    } else if chmod_needed {
++        fs::set_permissions(dest.join(dir), fs::Permissions::from_mode(mode))?;
++    }
++    made.insert(dir);
++    Ok(())
++}
++
+ fn copy_file(source: &Path, target: &Path, mode: u32) -> io::Result<()> {
+     if fs::symlink_metadata(target).is_ok() {
+         fs::remove_file(target)?;
+@@ -79,9 +210,15 @@ fn copy_file(source: &Path, target: &Path, mode: u32) -> io::Result<()> {
+     fs::set_permissions(target, fs::Permissions::from_mode(mode))
+ }
+ 
++/// mkdir with npm's directory mode. node-tar (pacote passes noChmod) and
++/// arborist's mkdir never chmod: the mode comes from mkdir(0o777) and the
++/// process umask, so a chmod is only needed when `mode` differs from that.
+ fn create_dir(dir: &Path, mode: u32) -> io::Result<()> {
+     match fs::create_dir(dir) {
+-        Ok(()) => fs::set_permissions(dir, fs::Permissions::from_mode(mode)),
++        Ok(()) if mode != 0o777 & !crate::install::current_umask() => {
++            fs::set_permissions(dir, fs::Permissions::from_mode(mode))
++        }
++        Ok(()) => Ok(()),
+         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+         Err(e) => Err(e),
+     }

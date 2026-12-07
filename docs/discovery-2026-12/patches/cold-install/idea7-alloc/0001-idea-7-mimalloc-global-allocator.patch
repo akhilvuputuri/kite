@@ -1,0 +1,82 @@
+From 9a6107ec8fbc730cf5fa8186c888c4f9932aa395 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 12:55:19 +0000
+Subject: [PATCH] idea 7: mimalloc global allocator
+
+---
+ Cargo.lock  | 19 +++++++++++++++++++
+ Cargo.toml  |  1 +
+ src/main.rs |  3 +++
+ 3 files changed, 23 insertions(+)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 71e4af8..159f21e 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -462,6 +462,7 @@ dependencies = [
+  "base64 0.22.1",
+  "flate2",
+  "libc",
++ "mimalloc",
+  "oxc",
+  "serde",
+  "serde_json",
+@@ -477,6 +478,15 @@ version = "0.2.191"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+ 
++[[package]]
++name = "libmimalloc-sys"
++version = "0.1.49"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
++dependencies = [
++ "cc",
++]
++
+ [[package]]
+ name = "litemap"
+ version = "0.8.3"
+@@ -495,6 +505,15 @@ version = "2.8.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+ 
++[[package]]
++name = "mimalloc"
++version = "0.1.52"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
++dependencies = [
++ "libmimalloc-sys",
++]
++
+ [[package]]
+ name = "miniz_oxide"
+ version = "0.9.1"
+diff --git a/Cargo.toml b/Cargo.toml
+index 9c1abd2..4cffde7 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -16,6 +16,7 @@ path = "src/main.rs"
+ base64 = "0.22"
+ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+ libc = "0.2"
++mimalloc = { version = "0.1", default-features = false }
+ oxc = { version = "0.158.0", default-features = false, features = ["ast_visit", "codegen", "semantic", "transformer"] }
+ serde = "1"
+ serde_json = { version = "1", features = ["preserve_order"] }
+diff --git a/src/main.rs b/src/main.rs
+index 54ad127..a22562a 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,4 +1,7 @@
+ mod bins;
++#[global_allocator]
++static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
++
+ mod build;
+ mod collate;
+ mod config;
+-- 
+2.43.0
+

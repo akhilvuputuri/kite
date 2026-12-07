@@ -1,0 +1,411 @@
+From be70796cb26247a5ebf73ab0b4ca80f25029e99b Mon Sep 17 00:00:00 2001
+From: proto <a@b>
+Date: Mon, 7 Dec 2026 12:16:13 +0000
+Subject: [PATCH 1/6] P1: typed borrowed packument parse; per-version manifests
+ kept as raw spans
+
+---
+ Cargo.lock               |   1 +
+ Cargo.toml               |   5 +-
+ src/resolve/mod.rs       |   1 +
+ src/resolve/packument.rs | 154 +++++++++++++++++++++++++++++++++++++++
+ src/resolve/registry.rs  |  95 ++++++++++++------------
+ 5 files changed, 204 insertions(+), 52 deletions(-)
+ create mode 100644 src/resolve/packument.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 71e4af8..30675c9 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -461,6 +461,7 @@ version = "0.2.0"
+ dependencies = [
+  "base64 0.22.1",
+  "flate2",
++ "indexmap",
+  "libc",
+  "oxc",
+  "serde",
+diff --git a/Cargo.toml b/Cargo.toml
+index 9c1abd2..03df67a 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -17,8 +17,9 @@ base64 = "0.22"
+ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+ libc = "0.2"
+ oxc = { version = "0.158.0", default-features = false, features = ["ast_visit", "codegen", "semantic", "transformer"] }
+-serde = "1"
+-serde_json = { version = "1", features = ["preserve_order"] }
++indexmap = "2"
++serde = { version = "1", features = ["derive"] }
++serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+ sha1 = "0.10"
+ sha2 = "0.10"
+ tar = { version = "0.4", default-features = false }
+diff --git a/src/resolve/mod.rs b/src/resolve/mod.rs
+index 9f6029b..cade1b0 100644
+--- a/src/resolve/mod.rs
++++ b/src/resolve/mod.rs
+@@ -4,6 +4,7 @@
+ mod build;
+ mod flags;
+ mod npa;
++mod packument;
+ mod place;
+ mod registry;
+ mod save;
+diff --git a/src/resolve/packument.rs b/src/resolve/packument.rs
+new file mode 100644
+index 0000000..04c6c3d
+--- /dev/null
++++ b/src/resolve/packument.rs
+@@ -0,0 +1,154 @@
++//! A packument held as its raw bytes plus an index: the top-level fields the
++//! resolver reads (`name`, `dist-tags`, the `versions` keys, `time`) are
++//! extracted with a borrowed, typed serde pass; each version's manifest stays
++//! an unparsed byte span until that version is actually considered.
++
++use std::borrow::Cow;
++use std::collections::HashMap;
++use std::ops::Range;
++use std::sync::OnceLock;
++
++use indexmap::IndexMap;
++use serde::Deserialize;
++use serde::de::{Deserializer, MapAccess, Visitor};
++use serde_json::value::RawValue;
++use serde_json::{Map, Value};
++
++pub struct Packument {
++    body: Vec<u8>,
++    pub name: Option<String>,
++    pub dist_tags: HashMap<String, String>,
++    /// Version key -> byte span of its manifest in `body`, in document order
++    /// (a later duplicate key replaces the value but keeps the position, as
++    /// serde_json's preserve_order map does).
++    versions: IndexMap<String, Range<usize>>,
++    time: Option<Range<usize>>,
++    times: OnceLock<HashMap<String, String>>,
++}
++
++#[derive(Deserialize)]
++struct Doc<'a> {
++    #[serde(borrow, default)]
++    name: Option<Cow<'a, str>>,
++    #[serde(rename = "dist-tags", borrow, default)]
++    dist_tags: Option<&'a RawValue>,
++    #[serde(borrow, default)]
++    versions: Option<Versions<'a>>,
++    #[serde(borrow, default)]
++    time: Option<&'a RawValue>,
++}
++
++struct Versions<'a>(Vec<(Cow<'a, str>, &'a RawValue)>);
++
++impl<'de: 'a, 'a> Deserialize<'de> for Versions<'a> {
++    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
++        struct V<'a>(std::marker::PhantomData<&'a ()>);
++        impl<'de: 'a, 'a> Visitor<'de> for V<'a> {
++            type Value = Versions<'a>;
++            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
++                f.write_str("a versions object")
++            }
++            fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<Self::Value, M::Error> {
++                let mut out = Vec::new();
++                while let Some((k, v)) = m.next_entry::<Cow<'a, str>, &'a RawValue>()? {
++                    out.push((k, v));
++                }
++                Ok(Versions(out))
++            }
++            // A non-object `versions` behaves like a missing one.
++            fn visit_unit<E>(self) -> Result<Self::Value, E> {
++                Ok(Versions(Vec::new()))
++            }
++        }
++        d.deserialize_any(V(std::marker::PhantomData))
++            .or_else(|_: D::Error| Ok(Versions(Vec::new())))
++    }
++}
++
++/// The two per-version fields npm-pick-manifest sorts candidates by.
++#[derive(Deserialize, Default)]
++pub struct PickMeta {
++    #[serde(default)]
++    pub engines: Option<Value>,
++    #[serde(default)]
++    pub deprecated: Option<Value>,
++}
++
++fn span(body: &[u8], raw: &RawValue) -> Range<usize> {
++    let start = raw.get().as_ptr() as usize - body.as_ptr() as usize;
++    start..start + raw.get().len()
++}
++
++fn string_map(raw: Option<&str>) -> HashMap<String, String> {
++    let Some(raw) = raw else { return HashMap::new() };
++    // Only string values matter (`as_str` in the old code); others are dropped.
++    let m: Map<String, Value> = serde_json::from_str(raw).unwrap_or_default();
++    m.into_iter()
++        .filter_map(|(k, v)| match v {
++            Value::String(s) => Some((k, s)),
++            _ => None,
++        })
++        .collect()
++}
++
++impl Packument {
++    pub fn parse(body: Vec<u8>) -> Result<Packument, serde_json::Error> {
++        let (name, dist_tags, versions, time) = {
++            let doc: Doc = serde_json::from_slice(&body)?;
++            let mut versions = IndexMap::new();
++            for (k, v) in doc.versions.map(|v| v.0).unwrap_or_default() {
++                versions.insert(k.into_owned(), span(&body, v));
++            }
++            (
++                doc.name.map(Cow::into_owned),
++                string_map(doc.dist_tags.map(RawValue::get)),
++                versions,
++                doc.time.map(|t| span(&body, t)),
++            )
++        };
++        Ok(Packument {
++            body,
++            name,
++            dist_tags,
++            versions,
++            time,
++            times: OnceLock::new(),
++        })
++    }
++
++    pub fn versions(&self) -> impl Iterator<Item = &str> {
++        self.versions.keys().map(String::as_str)
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.versions.is_empty()
++    }
++
++    pub fn has(&self, v: &str) -> bool {
++        self.versions.contains_key(v)
++    }
++
++    fn raw(&self, v: &str) -> Option<&[u8]> {
++        self.versions.get(v).map(|r| &self.body[r.clone()])
++    }
++
++    /// The whole manifest of one version, if it is an object.
++    pub fn manifest(&self, v: &str) -> Option<Map<String, Value>> {
++        serde_json::from_slice(self.raw(v)?).ok()
++    }
++
++    pub fn pick_meta(&self, v: &str) -> PickMeta {
++        self.raw(v)
++            .and_then(|r| serde_json::from_slice(r).ok())
++            .unwrap_or_default()
++    }
++
++    /// `time` as version -> timestamp (parsed once, only when `--before` asks).
++    pub fn times(&self) -> Option<&HashMap<String, String>> {
++        let span = self.time.clone()?;
++        Some(
++            self.times
++                .get_or_init(|| string_map(std::str::from_utf8(&self.body[span]).ok())),
++        )
++    }
++}
+diff --git a/src/resolve/registry.rs b/src/resolve/registry.rs
+index 4aa8e88..a9aa94d 100644
+--- a/src/resolve/registry.rs
++++ b/src/resolve/registry.rs
+@@ -10,13 +10,14 @@ use std::thread;
+ 
+ use serde_json::{Map, Value};
+ 
++use super::packument::{Packument, PickMeta};
+ use crate::fetch;
+ use crate::semver::{Range, Version};
+ 
+ /// npm's resolution also checks `engines.npm`; kite mirrors npm 10.9.9.
+ pub const NPM_VERSION: &str = "10.9.9";
+ 
+-type Slot = Result<Arc<Value>, String>;
++type Slot = Result<Arc<Packument>, String>;
+ 
+ struct Shared {
+     done: Mutex<HashMap<String, Slot>>,
+@@ -68,7 +69,7 @@ impl Registry {
+         }
+     }
+ 
+-    fn load(cache_dir: &PathBuf, name: &str) -> Result<Value, String> {
++    fn load(cache_dir: &PathBuf, name: &str) -> Result<Packument, String> {
+         let safe: String = name.replace('/', "%2f");
+         let body_path = cache_dir.join(format!("{safe}.json"));
+         let meta_path = cache_dir.join(format!("{safe}.etag"));
+@@ -81,9 +82,9 @@ impl Registry {
+             None => (meta.clone().filter(|t| !t.is_empty()), 0),
+         };
+         let cached = body_path.exists();
+-        let read_cached = || -> Result<Value, String> {
++        let read_cached = || -> Result<Packument, String> {
+             let text = fs::read(&body_path).map_err(|e| format!("{name}: cached packument: {e}"))?;
+-            serde_json::from_slice(&text).map_err(|e| format!("{name}: cached packument: {e}"))
++            Packument::parse(text).map_err(|e| format!("{name}: cached packument: {e}"))
+         };
+         if cached
+             && now_secs().saturating_sub(fetched_at) < FRESH_SECS
+@@ -101,14 +102,15 @@ impl Registry {
+                 read_cached()
+             }
+             Ok(fetch::Revalidated::Fresh { body, etag }) => {
+-                let value: Value = serde_json::from_slice(&body).map_err(|e| format!("{name}: packument: {e}"))?;
+                 let _ = fs::create_dir_all(cache_dir);
+                 let tmp = cache_dir.join(format!(
+                     "{safe}.json.{}.{:?}",
+                     std::process::id(),
+                     thread::current().id()
+                 ));
+-                if fs::write(&tmp, &body).is_ok() && fs::rename(&tmp, &body_path).is_ok() {
++                let ok = fs::write(&tmp, &body).is_ok() && fs::rename(&tmp, &body_path).is_ok();
++                let value = Packument::parse(body).map_err(|e| format!("{name}: packument: {e}"))?;
++                if ok {
+                     write_meta(etag.as_deref());
+                 }
+                 Ok(value)
+@@ -179,7 +181,7 @@ impl Registry {
+         }
+     }
+ 
+-    pub fn packument(&self, name: &str) -> Result<Arc<Value>, String> {
++    pub fn packument(&self, name: &str) -> Result<Arc<Packument>, String> {
+         self.enqueue(name, true);
+         let mut done = self.shared.done.lock().unwrap();
+         loop {
+@@ -190,8 +192,8 @@ impl Registry {
+         }
+     }
+ 
+-    fn engine_ok(&self, manifest: &Value) -> bool {
+-        let Some(engines) = manifest.get("engines").and_then(Value::as_object) else {
++    fn engine_ok(&self, meta: &PickMeta) -> bool {
++        let Some(engines) = meta.engines.as_ref().and_then(Value::as_object) else {
+             return true;
+         };
+         let check = |want: Option<&Value>, have: Option<Version>| -> bool {
+@@ -204,34 +206,27 @@ impl Registry {
+         check(engines.get("node"), super::node_version()) && check(engines.get("npm"), Version::parse(NPM_VERSION))
+     }
+ 
+-    fn is_before(&self, times: Option<&Map<String, Value>>, version: &str) -> bool {
++    fn is_before(&self, times: Option<&HashMap<String, String>>, version: &str) -> bool {
+         let (Some(before), Some(times)) = (&self.before, times) else {
+             return true;
+         };
+-        match times.get(version).and_then(Value::as_str) {
+-            Some(t) => t <= before.as_str(),
++        match times.get(version) {
++            Some(t) => t.as_str() <= before.as_str(),
+             None => true,
+         }
+     }
+ 
+     /// npm-pick-manifest for a registry spec: a tag, an exact version or a
+     /// range. Returns the chosen version's manifest.
+-    pub fn pick(&self, packument: &Value, wanted: &PickSpec) -> Result<Map<String, Value>, String> {
+-        let name = packument.get("name").and_then(Value::as_str).unwrap_or("?");
+-        let empty = Map::new();
+-        let versions = packument.get("versions").and_then(Value::as_object).unwrap_or(&empty);
+-        let tags = packument.get("dist-tags").and_then(Value::as_object);
+-        let times = if self.before.is_some() {
+-            packument.get("time").and_then(Value::as_object)
+-        } else {
+-            None
+-        };
+-        let get = |v: &str| versions.get(v).and_then(Value::as_object).cloned();
++    pub fn pick(&self, packument: &Packument, wanted: &PickSpec) -> Result<Map<String, Value>, String> {
++        let name = packument.name.as_deref().unwrap_or("?");
++        let tags = &packument.dist_tags;
++        let times = if self.before.is_some() { packument.times() } else { None };
++        let get = |v: &str| packument.manifest(v);
+         let range_text = match wanted {
+             PickSpec::Tag(tag) => {
+                 let ver = tags
+-                    .and_then(|t| t.get(tag))
+-                    .and_then(Value::as_str)
++                    .get(tag)
+                     .ok_or_else(|| format!("ETARGET: no dist-tag {tag:?} for {name}"))?;
+                 if self.is_before(times, ver) {
+                     return get(ver).ok_or_else(|| format!("ETARGET: {name}@{ver} is missing"));
+@@ -254,44 +249,44 @@ impl Registry {
+         };
+         let range = Range::parse(&range_text).ok_or_else(|| format!("invalid range {range_text:?} for {name}"))?;
+         // 1. dist-tags.latest when it qualifies.
+-        if let Some(latest) = tags.and_then(|t| t.get("latest")).and_then(Value::as_str) {
++        if let Some(latest) = tags.get("latest") {
+             let satisfies = range_text.trim() == "*" || Version::parse(latest).is_some_and(|v| range.satisfies(&v));
+-            if satisfies
+-                && let Some(m) = versions.get(latest)
+-                && self.is_before(times, latest)
+-                && self.engine_ok(m)
+-                && !deprecated(m)
+-            {
+-                return Ok(m.as_object().cloned().unwrap_or_default());
++            if satisfies && packument.has(latest) && self.is_before(times, latest) {
++                let meta = packument.pick_meta(latest);
++                if self.engine_ok(&meta) && !deprecated(&meta) {
++                    return Ok(get(latest).unwrap_or_default());
++                }
+             }
+         }
+         // 2. Otherwise the best candidate.
+-        let mut candidates: Vec<(Version, &Value)> = versions
+-            .iter()
+-            .filter(|(v, _)| self.is_before(times, v))
+-            .filter_map(|(v, m)| Version::parse(v).map(|parsed| (parsed, m)))
++        let candidates: Vec<(Version, &str)> = packument
++            .versions()
++            .filter(|v| self.is_before(times, v))
++            .filter_map(|v| Version::parse(v).map(|parsed| (parsed, v)))
+             .filter(|(v, _)| range.satisfies(v))
+             .collect();
+-        if versions.is_empty() {
++        if packument.is_empty() {
+             return Err(format!("ENOVERSIONS: no versions of {name} are available"));
+         }
+-        candidates.sort_by(|(va, ma), (vb, mb)| {
+-            let key = |m: &Value| {
+-                let engine = self.engine_ok(m);
+-                let dep = deprecated(m);
+-                (!dep && engine, engine, !dep)
+-            };
+-            key(mb).cmp(&key(ma)).then_with(|| vb.cmp(va))
+-        });
+-        candidates
++        let mut keyed: Vec<((bool, bool, bool), Version, &str)> = candidates
++            .into_iter()
++            .map(|(v, raw)| {
++                let meta = packument.pick_meta(raw);
++                let engine = self.engine_ok(&meta);
++                let dep = deprecated(&meta);
++                ((!dep && engine, engine, !dep), v, raw)
++            })
++            .collect();
++        keyed.sort_by(|(ka, va, _), (kb, vb, _)| kb.cmp(ka).then_with(|| vb.cmp(va)));
++        keyed
+             .first()
+-            .and_then(|(_, m)| m.as_object().cloned())
++            .and_then(|(_, _, raw)| get(raw))
+             .ok_or_else(|| format!("ETARGET: no matching version of {name} for {range_text:?}"))
+     }
+ }
+ 
+-fn deprecated(m: &Value) -> bool {
+-    match m.get("deprecated") {
++fn deprecated(m: &PickMeta) -> bool {
++    match &m.deprecated {
+         Some(Value::String(s)) => !s.is_empty(),
+         Some(Value::Bool(b)) => *b,
+         _ => false,
+-- 
+2.43.0
+

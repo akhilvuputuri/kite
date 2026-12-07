@@ -1,0 +1,136 @@
+diff --git a/src/install.rs b/src/install.rs
+index b3f01ca..7c10eb3 100644
+--- a/src/install.rs
++++ b/src/install.rs
+@@ -793,7 +793,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+     };
+     let done: std::sync::Mutex<Vec<(String, std::sync::Arc<crate::store::StoredPackage>)>> = std::sync::Mutex::new(Vec::new());
+     let cpu_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+-    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>)>(cpu_jobs * 2);
++    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>, Vec<u8>)>(cpu_jobs * 2);
+     let rx = std::sync::Mutex::new(rx);
+     let indexes: Vec<usize> = (0..unique.len()).collect();
+     let net_result = std::thread::scope(|scope| {
+@@ -801,14 +801,14 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+             scope.spawn(|| {
+                 loop {
+                     let job = rx.lock().unwrap().recv();
+-                    let Ok((i, buf)) = job else { return };
++                    let Ok((i, buf, digest)) = job else { return };
+                     // After a failure keep draining so no download blocks.
+                     if cpu_error.lock().unwrap().is_some() {
+                         continue;
+                     }
+                     let (integrity, url) = &unique[i];
+                     let r = store
+-                        .store_buffer(integrity, url, &buf)
++                        .store_buffer(integrity, url, &buf, Some(&digest))
+                         .and_then(|pkg| on_stored(integrity.store_key(), pkg));
+                     crate::gunzip::return_buffer(buf);
+                     match r {
+@@ -828,8 +828,8 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+                     let entry = on_stored(integrity.store_key(), pkg)?;
+                     done.lock().unwrap().push(entry);
+                 }
+-                crate::store::Fetched::Buffer(buf) => {
+-                    tx.send((i, buf)).map_err(|_| "unpack workers stopped".to_string())?;
++                crate::store::Fetched::Buffer(buf, digest) => {
++                    tx.send((i, buf, digest)).map_err(|_| "unpack workers stopped".to_string())?;
+                 }
+             }
+             Ok::<_, String>(())
+diff --git a/src/store.rs b/src/store.rs
+index 4fb835e..33712a9 100644
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -26,14 +26,22 @@ pub struct Store {
+ 
+ pub enum Fetched {
+     Stored(StoredPackage),
+-    Buffer(Vec<u8>),
++    /// The tarball and its digest, computed while it was read.
++    Buffer(Vec<u8>, Vec<u8>),
+ }
+ 
+ enum Body<'a> {
+-    Buffer(&'a [u8]),
++    Buffer(&'a [u8], Option<&'a [u8]>),
+     Stream(Box<dyn io::Read + Send>),
+ }
+ 
++/// Buffered tarballs above this size are unpacked on their download thread
++/// instead of the per-core workers (KITE_INLINE_MIN, default 2 MiB).
++fn inline_min() -> u64 {
++    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *N.get_or_init(|| std::env::var("KITE_INLINE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(2 << 20))
++}
++
+ /// Files in one tarball above which writes are spread over threads
+ /// (KITE_PAR_WRITE_MIN; default: never).
+ fn par_min() -> usize {
+@@ -162,11 +170,23 @@ impl Store {
+         fetch::check_registry_url(url)?;
+         if let Ok((body, Some(len))) = fetch::open_sized(url) {
+             if len <= buffer_max {
++                // Hashed while it arrives, on the (mostly idle) download thread.
+                 let mut buf = crate::gunzip::take_buffer(len as usize);
+-                if io::Read::read_to_end(&mut io::Read::take(body, buffer_max + 1), &mut buf).is_ok()
+-                    && buf.len() as u64 == len
+-                {
+-                    return Ok(Fetched::Buffer(buf));
++                let mut hashing = HashingReader {
++                    inner: io::Read::take(body, buffer_max + 1),
++                    hasher: Some(integrity.hasher()),
++                    bytes: 0,
++                };
++                if io::Read::read_to_end(&mut hashing, &mut buf).is_ok() && buf.len() as u64 == len {
++                    let digest = hashing.hasher.take().expect("hasher").finish();
++                    // Big tarballs are unpacked right here so they do not
++                    // hold up the per-core workers' queue of small ones.
++                    if len > inline_min() {
++                        let r = self.store_buffer(integrity, url, &buf, Some(&digest));
++                        crate::gunzip::return_buffer(buf);
++                        return r.map(Fetched::Stored);
++                    }
++                    return Ok(Fetched::Buffer(buf, digest));
+                 }
+                 crate::gunzip::return_buffer(buf);
+             } else {
+@@ -189,8 +209,14 @@ impl Store {
+ 
+     /// Verifies and unpacks a tarball that was read into memory; falls back
+     /// to downloading again (with retries) if unpacking fails.
+-    pub fn store_buffer(&self, integrity: &Integrity, url: &str, buf: &[u8]) -> Result<StoredPackage, String> {
+-        match self.unpack(integrity, url, Body::Buffer(buf)) {
++    pub fn store_buffer(
++        &self,
++        integrity: &Integrity,
++        url: &str,
++        buf: &[u8],
++        digest: Option<&[u8]>,
++    ) -> Result<StoredPackage, String> {
++        match self.unpack(integrity, url, Body::Buffer(buf, digest)) {
+             Ok((dir, files)) => Ok(StoredPackage {
+                 dir,
+                 files,
+@@ -278,10 +304,16 @@ impl Store {
+         };
+         let (files, metas) = match body {
+             // A buffered tarball is verified before anything is unpacked.
+-            Body::Buffer(buf) => {
+-                let mut hasher = integrity.hasher();
+-                hasher.update(buf);
+-                if !integrity.matches(&hasher.finish()) {
++            Body::Buffer(buf, digest) => {
++                let ok = match digest {
++                    Some(d) => integrity.matches(d),
++                    None => {
++                        let mut hasher = integrity.hasher();
++                        hasher.update(buf);
++                        integrity.matches(&hasher.finish())
++                    }
++                };
++                if !ok {
+                     return Err(mismatch());
+                 }
+                 BYTES.fetch_add(buf.len() as u64, Ordering::Relaxed);

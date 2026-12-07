@@ -1,0 +1,80 @@
+diff --git a/src/install.rs b/src/install.rs
+index edf5811..d5a006d 100644
+--- a/src/install.rs
++++ b/src/install.rs
+@@ -628,9 +628,29 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+     }
+     mark("clear");
+ 
++    // npm ci just emptied the root node_modules, so nothing under it can be
++    // in the way: no destination probes, removals or set-aside folders, and
++    // parents are created optimistically. Link targets' node_modules are not
++    // emptied, so their packages take the general path.
++    let fresh = |e: &Entry| mode == Mode::Clean && e.path.starts_with("node_modules/");
+     let place = |i: usize, pkg: Option<&crate::store::StoredPackage>| -> Result<(), String> {
+         let e = &lock.entries[i];
+         let dest = dir.join(&e.path);
++        if fresh(e) {
++            if let Some(parent) = dest.parent() {
++                link::mkdir_optimistic(parent, umask).map_err(|err| format!("{}: {err}", parent.display()))?;
++            }
++            if e.link {
++                let target_abs = dir.join(e.resolved.as_deref().unwrap_or_default());
++                let rel = relative_path(dest.parent().unwrap_or(dir), &target_abs);
++                return std::os::unix::fs::symlink(&rel, &dest).map_err(|err| format!("{}: {err}", dest.display()));
++            }
++            let pkg = pkg.expect("registry packages are stored before placing");
++            return link::materialize(&pkg.dir, &pkg.files, &dest, umask, e.has_install_script, &|| {
++                crate::store::mark_linked(&pkg.dir)
++            })
++            .map_err(|err| format!("{}: {err}", e.path));
++        }
+         if let Some(parent) = dest.parent() {
+             link::mkdirp(parent, umask).map_err(|err| format!("{}: {err}", parent.display()))?;
+         }
+@@ -715,7 +735,9 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+         let key = integrity.store_key();
+         let pkg = store.ensure(integrity, url)?;
+         for &i in locations.get(&key).map(Vec::as_slice).unwrap_or_default() {
+-            if depth(&lock.entries[i].path) == 1 && changed.contains(&i) {
++            // On a fresh tree order does not matter, so every depth is
++            // placed by the same pool as soon as its entry is stored.
++            if (depth(&lock.entries[i].path) == 1 || fresh(&lock.entries[i])) && changed.contains(&i) {
+                 place(i, Some(&pkg))?;
+             }
+         }
+@@ -769,7 +791,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+     for &i in plan.install.iter().filter(|i| changed.contains(i)) {
+         let e = &lock.entries[i];
+         let d = depth(&e.path);
+-        if d == 1 && !e.link {
++        if (d == 1 || fresh(e)) && !e.link {
+             continue;
+         }
+         if by_depth.len() <= d {
+diff --git a/src/link.rs b/src/link.rs
+index 586e0f2..27768e4 100644
+--- a/src/link.rs
++++ b/src/link.rs
+@@ -101,6 +101,21 @@ fn create_dirs(root: &Path, dir: &Path, mode: u32, made: &mut HashSet<PathBuf>)
+     Ok(())
+ }
+ 
++/// Creates `dir` and missing parents with npm's directory mode, trying the
++/// mkdir first and walking up only on ENOENT (no stat before each mkdir).
++pub fn mkdir_optimistic(dir: &Path, umask: u32) -> io::Result<()> {
++    match create_dir(dir, dir_mode(umask)) {
++        Ok(()) => Ok(()),
++        Err(e) if e.kind() == io::ErrorKind::NotFound => {
++            if let Some(parent) = dir.parent() {
++                mkdir_optimistic(parent, umask)?;
++            }
++            create_dir(dir, dir_mode(umask))
++        }
++        Err(e) => Err(e),
++    }
++}
++
+ /// Creates `dir` and missing parents with npm's directory mode.
+ pub fn mkdirp(dir: &Path, umask: u32) -> io::Result<()> {
+     if dir.is_dir() {

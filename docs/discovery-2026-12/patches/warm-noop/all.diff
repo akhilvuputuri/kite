@@ -1,0 +1,1273 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 9c1abd2..cd63428 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -16,6 +16,7 @@ path = "src/main.rs"
+ base64 = "0.22"
+ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+ libc = "0.2"
++tikv-jemallocator = "0.6"
+ oxc = { version = "0.158.0", default-features = false, features = ["ast_visit", "codegen", "semantic", "transformer"] }
+ serde = "1"
+ serde_json = { version = "1", features = ["preserve_order"] }
+diff --git a/src/bins.rs b/src/bins.rs
+index 5f3bc26..582fe1e 100644
+--- a/src/bins.rs
++++ b/src/bins.rs
+@@ -166,9 +166,17 @@ impl<'a> BinLinker<'a> {
+ /// like `readFile(file, 'utf8')`, and replaces it atomically.
+ pub fn fix_bin(path: &Path, umask: u32) -> io::Result<()> {
+     let real = fs::canonicalize(path)?;
+-    link::make_private(&real)?;
+     let mode = 0o777 & !umask;
+-    fs::set_permissions(&real, fs::Permissions::from_mode(mode))?;
++    // A target that already has the mode needs no chmod, so it can keep
++    // sharing its inode with the store (a CRLF fix below writes a new file
++    // and renames it over, which never touches the shared inode).
++    {
++        use std::os::unix::fs::MetadataExt;
++        if fs::symlink_metadata(&real)?.mode() & 0o7777 != mode {
++            link::make_private(&real)?;
++            fs::set_permissions(&real, fs::Permissions::from_mode(mode))?;
++        }
++    }
+     let mut head = vec![0u8; 2048];
+     let n = {
+         use std::io::Read;
+diff --git a/src/fastpath.rs b/src/fastpath.rs
+new file mode 100644
+index 0000000..9e55ab0
+--- /dev/null
++++ b/src/fastpath.rs
+@@ -0,0 +1,173 @@
++//! Prototype: an exact "nothing to do" check for a plain `kite install`.
++//!
++//! After a plain `install` that kept package-lock.json without asking the
++//! registry anything, Kite records in its store (never in the project, so
++//! node_modules stays exactly what npm makes) what that run saw: SHA-256 of
++//! package.json, package-lock.json and node_modules/.package-lock.json, the
++//! locations the hidden lockfile lists, the bin links the installed packages
++//! need, and every input that can change the plan (Kite version, umask,
++//! omit/ignore-scripts, platform, the `node` binary's identity).
++//!
++//! The next plain `install` is a no-op when all of that is unchanged, the
++//! same freshness walk arborist does (no folder newer than the hidden
++//! lockfile, every folder listed, every listed folder present) passes
++//! against the recorded locations, and every bin link resolves. Contents are
++//! always hashed, so a same-size rewrite with a restored mtime is caught;
++//! mtimes are only used where arborist itself uses them.
++
++use std::fs;
++use std::io::Write;
++use std::os::unix::fs::MetadataExt;
++use std::path::PathBuf;
++use std::sync::Mutex;
++
++use sha2::{Digest, Sha256};
++
++use crate::install::CiOptions;
++
++/// Set by reify on success: (hidden lockfile locations, bin link paths,
++/// installed package count).
++pub static LAST: Mutex<Option<(Vec<String>, Vec<String>, usize)>> = Mutex::new(None);
++
++fn hex(bytes: &[u8]) -> String {
++    let d = Sha256::digest(bytes);
++    d.iter().map(|b| format!("{b:02x}")).collect()
++}
++
++/// `node` on PATH: its path, size and mtime (engines checks depend on it).
++pub fn node_identity() -> String {
++    let Some(path) = std::env::var_os("PATH") else { return "-".into() };
++    for dir in std::env::split_paths(&path) {
++        let candidate = dir.join("node");
++        if let Ok(m) = fs::metadata(&candidate)
++            && m.is_file()
++            && m.mode() & 0o111 != 0
++        {
++            return format!("{}:{}:{}.{}", candidate.display(), m.len(), m.mtime(), m.mtime_nsec());
++        }
++    }
++    "-".into()
++}
++
++fn key(opts: &CiOptions) -> String {
++    let p = crate::platform::Platform::current();
++    format!(
++        "{} u{:03o} omit{}{}{} scripts{} {} {} {} {}",
++        env!("CARGO_PKG_VERSION"),
++        crate::install::current_umask(),
++        opts.omit.dev as u8,
++        opts.omit.optional as u8,
++        opts.omit.peer as u8,
++        !opts.ignore_scripts as u8,
++        p.os,
++        p.cpu,
++        p.libc.as_deref().unwrap_or("-"),
++        node_identity()
++    )
++}
++
++fn state_path(opts: &CiOptions) -> Option<PathBuf> {
++    let project = fs::canonicalize(&opts.dir).ok()?;
++    let id = hex(project.as_os_str().as_encoded_bytes());
++    Some(opts.store.join("state").join(&id[..32]))
++}
++
++/// Records the state after a successful plain install that kept the lockfile.
++pub fn record(opts: &CiOptions, pkg_text: &str, lock_text: &str) {
++    let Some((listed, bins, installed)) = LAST.lock().unwrap().take() else { return };
++    let Some(path) = state_path(opts) else { return };
++    let Ok(hidden) = fs::read(opts.dir.join("node_modules/.package-lock.json")) else { return };
++    let mut out = Vec::new();
++    let _ = writeln!(out, "kite-state 1\n{}", key(opts));
++    let _ = writeln!(
++        out,
++        "{}\n{}\n{}\n{installed}",
++        hex(pkg_text.as_bytes()),
++        hex(lock_text.as_bytes()),
++        hex(&hidden)
++    );
++    for l in &listed {
++        let _ = writeln!(out, "L{l}");
++    }
++    for b in &bins {
++        let _ = writeln!(out, "B{b}");
++    }
++    let _ = fs::create_dir_all(path.parent().unwrap());
++    let _ = crate::json::write_atomic(&path, &out);
++}
++
++/// Forgets the recorded state (any run that is not a recorded no-op).
++pub fn forget(opts: &CiOptions) {
++    if let Some(path) = state_path(opts) {
++        let _ = fs::remove_file(path);
++    }
++}
++
++/// Returns true when the install is a no-op and nothing needs to run.
++pub fn check(opts: &CiOptions, started: std::time::Instant) -> Result<bool, String> {
++    let Some(path) = state_path(opts) else { return Ok(false) };
++    let Ok(state) = fs::read_to_string(&path) else { return Ok(false) };
++    let mut lines = state.lines();
++    if lines.next() != Some("kite-state 1") || lines.next() != Some(key(opts).as_str()) {
++        return Ok(false);
++    }
++    let dir = &opts.dir;
++    let (Some(want_pkg), Some(want_lock), Some(want_hidden), Some(installed)) =
++        (lines.next(), lines.next(), lines.next(), lines.next())
++    else {
++        return Ok(false);
++    };
++    if dir.join("npm-shrinkwrap.json").exists() {
++        return Ok(false);
++    }
++    let Ok(pkg) = fs::read(dir.join("package.json")) else { return Ok(false) };
++    if hex(&pkg) != want_pkg {
++        return Ok(false);
++    }
++    let Ok(lock) = fs::read(dir.join("package-lock.json")) else { return Ok(false) };
++    if hex(&lock) != want_lock {
++        return Ok(false);
++    }
++    let hidden_path = dir.join("node_modules/.package-lock.json");
++    let Ok(hidden) = fs::read(&hidden_path) else { return Ok(false) };
++    if hex(&hidden) != want_hidden {
++        return Ok(false);
++    }
++    let mut listed = std::collections::HashSet::new();
++    let mut bins = Vec::new();
++    for l in lines {
++        if let Some(loc) = l.strip_prefix('L') {
++            listed.insert(loc.to_string());
++        } else if let Some(b) = l.strip_prefix('B') {
++            bins.push(b);
++        }
++    }
++    if !crate::resolve::hidden_fresh_with(dir, &hidden_path, &listed) {
++        return Ok(false);
++    }
++    // diff.js: a missing (or dangling) bin link makes its package change.
++    if !bins.iter().all(|b| fs::metadata(dir.join(b)).is_ok()) {
++        return Ok(false);
++    }
++    if !opts.quiet {
++        eprintln!("kite: kept package-lock.json");
++        eprintln!(
++            "kite: {installed} packages, 0 placed, 0 removed (0 downloaded) in {:.2}s",
++            started.elapsed().as_secs_f64()
++        );
++    }
++    if !opts.ignore_scripts {
++        let manifest = crate::install::read_manifest(dir)?;
++        let ctx = crate::scripts::Context {
++            command: "install",
++            node_env_production: opts.omit.dev,
++        };
++        crate::scripts::run_root(
++            dir,
++            &manifest,
++            &["preinstall", "install", "postinstall", "prepublish", "preprepare", "prepare", "postprepare"],
++            &ctx,
++        )?;
++    }
++    Ok(true)
++}
+diff --git a/src/install.rs b/src/install.rs
+index edf5811..0775c3c 100644
+--- a/src/install.rs
++++ b/src/install.rs
+@@ -217,6 +217,16 @@ pub fn network_concurrency() -> Result<usize, String> {
+     }
+ }
+ 
++/// Threads that link packages into node_modules: KITE_LINK_JOBS, default
++/// the number of CPUs (prototype knob).
++fn link_jobs(jobs: usize) -> usize {
++    std::env::var("KITE_LINK_JOBS")
++        .ok()
++        .and_then(|v| v.parse().ok())
++        .filter(|&n: &usize| n > 0)
++        .unwrap_or(jobs)
++}
++
+ /// How `reify` treats an existing node_modules.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Mode {
+@@ -229,6 +239,7 @@ pub enum Mode {
+ }
+ 
+ pub fn ci(opts: &CiOptions) -> Result<(), String> {
++    let _ = crate::resolve::CACHE_DIR.set(opts.store.clone());
+     reify(opts, Mode::Clean, None)
+ }
+ 
+@@ -272,13 +283,16 @@ struct Actual {
+ /// arborist loadActual: the hidden lockfile when nothing in node_modules is
+ /// newer than it, otherwise each installed package's package.json (which
+ /// carries no integrity, so those packages count as changed).
+-fn load_actual(dir: &Path, local_roots: &[String], previous: Option<&Lockfile>) -> HashMap<String, Actual> {
++/// Also returns the hidden lockfile's text when it was current.
++fn load_actual(
++    dir: &Path,
++    local_roots: &[String],
++    previous: Option<&Lockfile>,
++) -> (HashMap<String, Actual>, Option<String>) {
+     let nm = dir.join("node_modules");
+     let hidden = nm.join(".package-lock.json");
+-    if crate::resolve::hidden_lockfile_current(dir, &hidden)
+-        && let Ok(h) = Lockfile::read(&hidden)
+-    {
+-        return h
++    if let Some((h, text)) = crate::resolve::hidden_lockfile_load(dir, &hidden) {
++        let map = h
+             .entries
+             .iter()
+             .filter(|e| !e.is_root())
+@@ -296,6 +310,7 @@ fn load_actual(dir: &Path, local_roots: &[String], previous: Option<&Lockfile>)
+                 )
+             })
+             .collect();
++        return (map, Some(text));
+     }
+     // loadActual reaches a project folder only through a link on disk; with
+     // the link gone, that folder's node_modules is not part of the tree.
+@@ -333,7 +348,7 @@ fn load_actual(dir: &Path, local_roots: &[String], previous: Option<&Lockfile>)
+             }
+         }
+     }
+-    out
++    (out, None)
+ }
+ 
+ fn scan_node_modules(dir: &Path, owner: &str, out: &mut HashMap<String, Actual>) {
+@@ -441,6 +456,17 @@ fn unchanged(dir: &Path, e: &Entry, actual: &Actual, bins: &[(String, String)])
+ }
+ 
+ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Result<(), String> {
++    reify_with(opts, mode, previous, None)
++}
++
++/// `prebuilt`: the lockfile already parsed and validated by the caller,
++/// with npm ci's dependency flags, so neither is redone here.
++pub fn reify_with(
++    opts: &CiOptions,
++    mode: Mode,
++    previous: Option<&Lockfile>,
++    prebuilt: Option<(Lockfile, HashMap<String, crate::resolve::NodeFlags>)>,
++) -> Result<(), String> {
+     let started = Instant::now();
+     // Configuration errors must surface before node_modules is touched.
+     let network_concurrency = network_concurrency()?;
+@@ -454,10 +480,32 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+     };
+     let dir = &opts.dir;
+     let manifest = read_manifest(dir)?;
+-    let mut lock = Lockfile::read(&dir.join("package-lock.json"))?;
++    let has_prebuilt = prebuilt.is_some();
++    let (mut lock, ideal) = match prebuilt {
++        Some((lock, flags)) => (lock, flags),
++        None => {
++            let lock_path = dir.join("package-lock.json");
++            let lock_text =
++                fs::read_to_string(&lock_path).map_err(|e| format!("cannot read {}: {e}", lock_path.display()))?;
++            let lock = Lockfile::parse(&lock_text).map_err(|e| format!("{}: {e}", lock_path.display()))?;
++            lock.root().ok_or("lockfile has no root entry (\"\")")?;
++            // npm ci's ideal tree decides validity and the dependency flags.
++            let ideal = if mode == Mode::Clean && std::env::var_os("KITE_NO_CI_CACHE").is_none() {
++                crate::resolve::ci_ideal_flags_cached(dir, &lock_text, &lock, &opts.store)?
++            } else {
++                crate::resolve::ci_ideal_flags(dir, &lock, &opts.store)?
++            };
++            (lock, ideal)
++        }
++    };
+     lock.root().ok_or("lockfile has no root entry (\"\")")?;
+-    // npm ci's ideal tree decides validity and the dependency flags.
+-    let ideal = crate::resolve::ci_ideal_flags(dir, &lock, &opts.store)?;
++    // With a prebuilt lockfile the caller's `previous` is this same file;
++    // keep an unpruned copy only if pruning below would change it.
++    let previous_owned = if has_prebuilt && lock.entries.iter().any(|e| !e.is_root() && !ideal.contains_key(&e.path)) {
++        Some(lock.clone())
++    } else {
++        None
++    };
+     // Extraneous lockfile entries are pruned from the ideal tree, so they
+     // are not installed.
+     lock.entries.retain(|e| e.is_root() || ideal.contains_key(&e.path));
+@@ -525,6 +573,8 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+     // The bins each replaced package had before, removed when it is placed.
+     let mut old_bins: HashMap<String, Vec<(String, String)>> = HashMap::new();
+     let in_lockfile: HashSet<&str> = lock.entries.iter().map(|e| e.path.as_str()).collect();
++    // The hidden lockfile's text when it was current before this run.
++    let mut hidden_before: Option<String> = None;
+     let changed: HashSet<usize> = match mode {
+         Mode::Clean => plan.install.iter().copied().collect(),
+         Mode::Incremental { .. } => {
+@@ -535,7 +585,9 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+                 .map(|e| e.path.clone())
+                 .collect();
+             sweep_aside_leftovers(dir, &local_roots);
+-            let actual = load_actual(dir, &local_roots, previous);
++            let previous = if has_prebuilt { previous_owned.as_ref().or(Some(&lock)) } else { previous };
++            let (actual, hidden_text) = load_actual(dir, &local_roots, previous);
++            hidden_before = hidden_text;
+             let wanted: HashSet<&str> = plan.install.iter().map(|&i| lock.entries[i].path.as_str()).collect();
+             // Installed but no longer wanted, shallowest first. Only packages
+             // inside a node_modules folder are ever removed; link targets are
+@@ -628,9 +680,43 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+     }
+     mark("clear");
+ 
++    // npm ci just emptied the root node_modules, so nothing under it can be
++    // in the way: no destination probes, removals or set-aside folders, and
++    // parents are created optimistically. Link targets' node_modules are not
++    // emptied, so their packages take the general path.
++    let fresh = |e: &Entry| mode == Mode::Clean && e.path.starts_with("node_modules/");
++    // Build: rebuild.js runs registry dependencies first, then links.
++    let ctx = scripts::Context {
++        command: match mode {
++            Mode::Clean => "ci",
++            Mode::Incremental { command, .. } => command,
++        },
++        node_env_production: opts.omit.dev,
++    };
++    // node_modules/.package-lock.json depends only on the lockfile and the
++    // plan, so its text is built on another thread while packages are linked
++    // and written last (it must stay the newest thing in node_modules).
++    let (outcome, hidden_text) = std::thread::scope(|scope| {
++        let bg = scope.spawn(|| hidden_lockfile_text(dir, &lock, &plan));
++        let outcome = (|| -> Result<(usize, Vec<usize>), String> {
+     let place = |i: usize, pkg: Option<&crate::store::StoredPackage>| -> Result<(), String> {
+         let e = &lock.entries[i];
+         let dest = dir.join(&e.path);
++        if fresh(e) {
++            if let Some(parent) = dest.parent() {
++                link::mkdir_optimistic(parent, umask).map_err(|err| format!("{}: {err}", parent.display()))?;
++            }
++            if e.link {
++                let target_abs = dir.join(e.resolved.as_deref().unwrap_or_default());
++                let rel = relative_path(dest.parent().unwrap_or(dir), &target_abs);
++                return std::os::unix::fs::symlink(&rel, &dest).map_err(|err| format!("{}: {err}", dest.display()));
++            }
++            let pkg = pkg.expect("registry packages are stored before placing");
++            return link::materialize(&pkg.dir, &pkg.files, &dest, umask, e.has_install_script, &|| {
++                crate::store::mark_linked(&pkg.dir)
++            })
++            .map_err(|err| format!("{}: {err}", e.path));
++        }
+         if let Some(parent) = dest.parent() {
+             link::mkdirp(parent, umask).map_err(|err| format!("{}: {err}", parent.display()))?;
+         }
+@@ -709,13 +795,19 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+         locations.entry(integrity.store_key()).or_default().push(i);
+     }
+     // Downloads wait on the network, not the CPU: keep many in flight
+-    // regardless of core count (KITE_NETWORK_CONCURRENCY overrides).
+-    let fetch_jobs = network_concurrency;
++    // regardless of core count (KITE_NETWORK_CONCURRENCY overrides). When
++    // every package is already stored the work is only linking, which is
++    // CPU and directory-lock bound, so use the link pool size instead.
++    let link_jobs = link_jobs(opts.jobs);
++    let all_stored = unique.iter().all(|(integrity, _)| store.has(integrity));
++    let fetch_jobs = if all_stored { link_jobs } else { network_concurrency };
+     let stored = pool::map(&unique, fetch_jobs, |(integrity, url)| {
+         let key = integrity.store_key();
+         let pkg = store.ensure(integrity, url)?;
+         for &i in locations.get(&key).map(Vec::as_slice).unwrap_or_default() {
+-            if depth(&lock.entries[i].path) == 1 && changed.contains(&i) {
++            // On a fresh tree order does not matter, so every depth is
++            // placed by the same pool as soon as its entry is stored.
++            if (depth(&lock.entries[i].path) == 1 || fresh(&lock.entries[i])) && changed.contains(&i) {
+                 place(i, Some(&pkg))?;
+             }
+         }
+@@ -769,7 +861,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+     for &i in plan.install.iter().filter(|i| changed.contains(i)) {
+         let e = &lock.entries[i];
+         let d = depth(&e.path);
+-        if d == 1 && !e.link {
++        if (d == 1 || fresh(e)) && !e.link {
+             continue;
+         }
+         if by_depth.len() <= d {
+@@ -781,21 +873,13 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+         if level.is_empty() {
+             continue;
+         }
+-        pool::map(level, opts.jobs * 2, |&i| {
++        pool::map(level, link_jobs, |&i| {
+             let pkg = integrity_of.get(&i).map(|k| &stored[&k.store_key()]);
+             place(i, pkg)
+         })?;
+     }
+ 
+     mark("place");
+-    // Build: rebuild.js runs registry dependencies first, then links.
+-    let ctx = scripts::Context {
+-        command: match mode {
+-            Mode::Clean => "ci",
+-            Mode::Incremental { command, .. } => command,
+-        },
+-        node_env_production: opts.omit.dev,
+-    };
+     let mut deps: Vec<usize> = plan
+         .install
+         .iter()
+@@ -900,8 +984,14 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+     }
+ 
+     mark("bins+scripts");
++            Ok((downloaded, failed))
++        })();
++        (outcome, bg.join().expect("hidden lockfile thread"))
++    });
++    let (downloaded, failed) = outcome?;
+     // A failed optional package is removed with everything only it needed.
+-    if !failed.is_empty() {
++    let failed_any = !failed.is_empty();
++    if failed_any {
+         let graph = Graph::build(&lock.entries);
+         for i in failed {
+             for j in graph.optional_set(i) {
+@@ -919,9 +1009,32 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+         plan.install.retain(|i| plan.present.contains(i));
+     }
+ 
+-    write_hidden_lockfile(dir, &lock, &plan).map_err(|e| format!("writing node_modules/.package-lock.json: {e}"))?;
++    let hidden_text = if failed_any { hidden_lockfile_text(dir, &lock, &plan) } else { hidden_text };
++    // npm rewrites the hidden lockfile on every reify. Skipping the write is
++    // only equivalent when it was current at the start (so its mtime still
++    // vouches for every folder), nothing in the tree changed, and the bytes
++    // would be the same.
++    let untouched = changed.is_empty() && gone.is_empty() && !failed_any;
++    write_hidden_lockfile(dir, hidden_text, if untouched { hidden_before.as_deref() } else { None })
++        .map_err(|e| format!("writing node_modules/.package-lock.json: {e}"))?;
+ 
+     mark("hidden-lock");
++    if matches!(mode, Mode::Incremental { .. }) {
++        let listed: Vec<String> = plan.present.iter().map(|&i| lock.entries[i].path.clone()).collect();
++        let mut bin_paths = Vec::new();
++        for &i in &plan.install {
++            let e = &lock.entries[i];
++            if e.link {
++                continue;
++            }
++            if let Some(nm) = bins::node_modules_of(&e.path) {
++                for (name, _) in bins_of(e) {
++                    bin_paths.push(format!("{nm}/.bin/{name}"));
++                }
++            }
++        }
++        *crate::fastpath::LAST.lock().unwrap() = Some((listed, bin_paths, plan.install.len()));
++    }
+     let any_change = !changed.is_empty() || removed > 0;
+     let root_lifecycle = matches!(mode, Mode::Clean | Mode::Incremental { root_scripts: true, .. });
+     if !opts.ignore_scripts {
+@@ -1020,7 +1133,7 @@ fn relative_path(from_dir: &Path, to: &Path) -> PathBuf {
+ /// top-level keys and a metaFromNode entry for every node in the tree
+ /// except the root, sorted by json-stringify-nice and formatted like the
+ /// root package.json.
+-fn write_hidden_lockfile(dir: &Path, lock: &Lockfile, plan: &Plan) -> Result<(), String> {
++fn hidden_lockfile_text(dir: &Path, lock: &Lockfile, plan: &Plan) -> Result<String, String> {
+     let mut packages = Map::new();
+     for (i, e) in lock.entries.iter().enumerate() {
+         if !plan.present.contains(&i) {
+@@ -1090,18 +1203,22 @@ fn write_hidden_lockfile(dir: &Path, lock: &Lockfile, plan: &Plan) -> Result<(),
+     out.insert("lockfileVersion".into(), Value::from(3));
+     out.insert("requires".into(), Value::Bool(true));
+     out.insert("packages".into(), Value::Object(packages));
++    let style = fs::read_to_string(dir.join("package.json"))
++        .map(|t| json::Style::detect(&t))
++        .unwrap_or_default();
++    Ok(lockmeta::lockfile_text(&Value::Object(out), &style))
++}
++
++fn write_hidden_lockfile(dir: &Path, text: Result<String, String>, current: Option<&str>) -> Result<(), String> {
++    let text = text?;
+     let nm = dir.join("node_modules");
+     if !nm.is_dir() {
+         return Ok(());
+     }
+-    let style = fs::read_to_string(dir.join("package.json"))
+-        .map(|t| json::Style::detect(&t))
+-        .unwrap_or_default();
+-    fs::write(
+-        nm.join(".package-lock.json"),
+-        lockmeta::lockfile_text(&Value::Object(out), &style),
+-    )
+-    .map_err(|e| e.to_string())
++    if current == Some(text.as_str()) {
++        return Ok(());
++    }
++    fs::write(nm.join(".package-lock.json"), text).map_err(|e| e.to_string())
+ }
+ 
+ /// npm-normalize-package-bin mutates the manifest it links bins from, so
+diff --git a/src/link.rs b/src/link.rs
+index 586e0f2..f2395fb 100644
+--- a/src/link.rs
++++ b/src/link.rs
+@@ -36,6 +36,12 @@ pub fn materialize(
+     }
+     let dmode = dir_mode(umask);
+     create_dir(dest, dmode)?;
++    #[cfg(target_os = "linux")]
++    {
++        if !private && !HARDLINK_FAILED.load(Ordering::Relaxed) {
++            return materialize_at(src, files, dest, dmode, before_hard_link);
++        }
++    }
+     let mut made: HashSet<PathBuf> = HashSet::new();
+     made.insert(dest.to_path_buf());
+     let mut marked = false;
+@@ -71,6 +77,131 @@ pub fn materialize(
+     Ok(())
+ }
+ 
++/// An open directory descriptor, closed on drop.
++#[cfg(target_os = "linux")]
++pub struct DirFd(pub libc::c_int);
++
++#[cfg(target_os = "linux")]
++impl DirFd {
++    pub fn open(path: &Path) -> io::Result<DirFd> {
++        use std::os::unix::ffi::OsStrExt;
++        let c = std::ffi::CString::new(path.as_os_str().as_bytes())?;
++        // SAFETY: c is a valid NUL-terminated path.
++        let fd = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) };
++        if fd < 0 { Err(io::Error::last_os_error()) } else { Ok(DirFd(fd)) }
++    }
++}
++
++#[cfg(target_os = "linux")]
++impl Drop for DirFd {
++    fn drop(&mut self) {
++        // SAFETY: the descriptor is owned by this value.
++        unsafe { libc::close(self.0) };
++    }
++}
++
++/// Writes `rel` plus a NUL into `buf` and returns the C string pointer.
++#[cfg(target_os = "linux")]
++pub fn cpath<'a>(buf: &'a mut Vec<u8>, rel: &str) -> *const libc::c_char {
++    buf.clear();
++    buf.extend_from_slice(rel.as_bytes());
++    buf.push(0);
++    buf.as_ptr() as *const libc::c_char
++}
++
++/// Hard-links every file relative to two open directory descriptors (the
++/// store's package folder and the destination package folder), so the
++/// kernel resolves only the path inside the package instead of both whole
++/// absolute paths, and creates folders with `mkdirat`.
++#[cfg(target_os = "linux")]
++fn materialize_at(
++    src: &Path,
++    files: &[ExtractedFile],
++    dest: &Path,
++    dmode: u32,
++    before_hard_link: &dyn Fn() -> io::Result<()>,
++) -> io::Result<()> {
++    if files.is_empty() {
++        return Ok(());
++    }
++    // Without the marker the store could not tell that this entry is
++    // shared, so fall back to private copies.
++    if before_hard_link().is_err() {
++        for file in files {
++            let target = dest.join(&file.path);
++            if let Some(parent) = target.parent() {
++                fs::create_dir_all(parent)?;
++            }
++            copy_file(&src.join(&file.path), &target, file.mode)?;
++        }
++        return Ok(());
++    }
++    let sfd = DirFd::open(src)?;
++    let dfd = DirFd::open(dest)?;
++    let chmod_needed = dmode != 0o777 & !crate::install::current_umask();
++    let mut made: HashSet<&str> = HashSet::new();
++    let mut a = Vec::with_capacity(256);
++    let mut b = Vec::with_capacity(256);
++    for file in files {
++        let rel = file.path.as_str();
++        if let Some((parent, _)) = rel.rsplit_once('/') {
++            mkdirs_at(dfd.0, parent, dmode, chmod_needed, &mut made, dest)?;
++        }
++        if !HARDLINK_FAILED.load(Ordering::Relaxed) {
++            let pa = cpath(&mut a, rel);
++            let pb = cpath(&mut b, rel);
++            // SAFETY: both descriptors are open directories; paths are NUL-terminated.
++            let rc = unsafe { libc::linkat(sfd.0, pa, dfd.0, pb, 0) };
++            if rc == 0 {
++                continue;
++            }
++            let err = io::Error::last_os_error();
++            if err.kind() == io::ErrorKind::AlreadyExists {
++                // SAFETY: as above.
++                unsafe { libc::unlinkat(dfd.0, pb, 0) };
++                // SAFETY: as above.
++                if unsafe { libc::linkat(sfd.0, pa, dfd.0, pb, 0) } == 0 {
++                    continue;
++                }
++            } else {
++                HARDLINK_FAILED.store(true, Ordering::Relaxed);
++            }
++        }
++        copy_file(&src.join(rel), &dest.join(rel), file.mode)?;
++    }
++    Ok(())
++}
++
++#[cfg(target_os = "linux")]
++fn mkdirs_at<'a>(
++    dfd: libc::c_int,
++    dir: &'a str,
++    mode: u32,
++    chmod_needed: bool,
++    made: &mut HashSet<&'a str>,
++    dest: &Path,
++) -> io::Result<()> {
++    if made.contains(dir) {
++        return Ok(());
++    }
++    if let Some((parent, _)) = dir.rsplit_once('/') {
++        mkdirs_at(dfd, parent, mode, chmod_needed, made, dest)?;
++    }
++    let mut buf = Vec::with_capacity(dir.len() + 1);
++    let p = cpath(&mut buf, dir);
++    // SAFETY: dfd is an open directory and p is NUL-terminated.
++    if unsafe { libc::mkdirat(dfd, p, 0o777) } != 0 {
++        let err = io::Error::last_os_error();
++        if err.kind() != io::ErrorKind::AlreadyExists {
++            return Err(err);
++        }
++    } else if chmod_needed {
++        fs::set_permissions(dest.join(dir), fs::Permissions::from_mode(mode))?;
++    }
++    made.insert(dir);
++    Ok(())
++}
++
+ fn copy_file(source: &Path, target: &Path, mode: u32) -> io::Result<()> {
+     if fs::symlink_metadata(target).is_ok() {
+         fs::remove_file(target)?;
+@@ -79,9 +210,15 @@ fn copy_file(source: &Path, target: &Path, mode: u32) -> io::Result<()> {
+     fs::set_permissions(target, fs::Permissions::from_mode(mode))
+ }
+ 
++/// mkdir with npm's directory mode. node-tar (pacote passes noChmod) and
++/// arborist's mkdir never chmod: the mode comes from mkdir(0o777) and the
++/// process umask, so a chmod is only needed when `mode` differs from that.
+ fn create_dir(dir: &Path, mode: u32) -> io::Result<()> {
+     match fs::create_dir(dir) {
+-        Ok(()) => fs::set_permissions(dir, fs::Permissions::from_mode(mode)),
++        Ok(()) if mode != 0o777 & !crate::install::current_umask() => {
++            fs::set_permissions(dir, fs::Permissions::from_mode(mode))
++        }
++        Ok(()) => Ok(()),
+         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+         Err(e) => Err(e),
+     }
+@@ -101,6 +238,21 @@ fn create_dirs(root: &Path, dir: &Path, mode: u32, made: &mut HashSet<PathBuf>)
+     Ok(())
+ }
+ 
++/// Creates `dir` and missing parents with npm's directory mode, trying the
++/// mkdir first and walking up only on ENOENT (no stat before each mkdir).
++pub fn mkdir_optimistic(dir: &Path, umask: u32) -> io::Result<()> {
++    match create_dir(dir, dir_mode(umask)) {
++        Ok(()) => Ok(()),
++        Err(e) if e.kind() == io::ErrorKind::NotFound => {
++            if let Some(parent) = dir.parent() {
++                mkdir_optimistic(parent, umask)?;
++            }
++            create_dir(dir, dir_mode(umask))
++        }
++        Err(e) => Err(e),
++    }
++}
++
+ /// Creates `dir` and missing parents with npm's directory mode.
+ pub fn mkdirp(dir: &Path, umask: u32) -> io::Result<()> {
+     if dir.is_dir() {
+diff --git a/src/lockfile.rs b/src/lockfile.rs
+index 485c33d..ef603ba 100644
+--- a/src/lockfile.rs
++++ b/src/lockfile.rs
+@@ -68,7 +68,7 @@ impl Lockfile {
+ 
+     pub fn parse(text: &str) -> Result<Self, String> {
+         let value: Value = serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
+-        let Value::Object(raw) = value else {
++        let Value::Object(mut raw) = value else {
+             return Err("lockfile is not a JSON object".into());
+         };
+         match raw.get("lockfileVersion").and_then(Value::as_u64) {
+@@ -80,15 +80,18 @@ impl Lockfile {
+             }
+             None => return Err("lockfileVersion is missing".into()),
+         }
+-        let packages = raw
+-            .get("packages")
+-            .and_then(Value::as_object)
+-            .ok_or("lockfile has no \"packages\" object")?;
++        // `packages` moves into the entries (each keeps its own map); every
++        // reader of `raw` skips that key, and shift_remove keeps the order
++        // of the others.
++        let packages = match raw.shift_remove("packages") {
++            Some(Value::Object(p)) => p,
++            _ => return Err("lockfile has no \"packages\" object".into()),
++        };
+         let mut entries = Vec::with_capacity(packages.len());
+         for (path, value) in packages {
+-            let obj = value
+-                .as_object()
+-                .ok_or_else(|| format!("packages[{path:?}] is not an object"))?;
++            let Value::Object(obj) = value else {
++                return Err(format!("packages[{path:?}] is not an object"));
++            };
+             entries.push(parse_entry(path, obj)?);
+         }
+         Ok(Lockfile { raw, entries })
+@@ -122,12 +125,20 @@ fn text(obj: &Map<String, Value>, key: &str) -> Option<String> {
+     obj.get(key).and_then(Value::as_str).map(str::to_string)
+ }
+ 
+-fn parse_entry(path: &str, obj: &Map<String, Value>) -> Result<Entry, String> {
++fn parse_entry(path: String, obj: Map<String, Value>) -> Result<Entry, String> {
++    let obj_ref = &obj;
++    parse_entry_ref(path, obj_ref).map(|mut e| {
++        e.raw = obj;
++        e
++    })
++}
++
++fn parse_entry_ref(path: String, obj: &Map<String, Value>) -> Result<Entry, String> {
+     if path.split('/').any(|part| part == ".." || part == ".") || path.starts_with('/') {
+         return Err(format!("unsafe package location {path:?}"));
+     }
+     Ok(Entry {
+-        path: path.to_string(),
++        path,
+         version: text(obj, "version"),
+         resolved: text(obj, "resolved"),
+         integrity: text(obj, "integrity"),
+@@ -145,7 +156,7 @@ fn parse_entry(path: &str, obj: &Map<String, Value>) -> Result<Entry, String> {
+         dependencies: keys(obj, "dependencies"),
+         optional_dependencies: keys(obj, "optionalDependencies"),
+         peer_dependencies: keys(obj, "peerDependencies"),
+-        raw: obj.clone(),
++        raw: Map::new(),
+     })
+ }
+ 
+diff --git a/src/main.rs b/src/main.rs
+index 54ad127..cf2d73c 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,8 +1,12 @@
++#[global_allocator]
++static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
++
+ mod bins;
+ mod build;
+ mod collate;
+ mod config;
+ mod extract;
++mod fastpath;
+ mod fetch;
+ mod graph;
+ mod install;
+diff --git a/src/resolve/mod.rs b/src/resolve/mod.rs
+index 9f6029b..fdf7c72 100644
+--- a/src/resolve/mod.rs
++++ b/src/resolve/mod.rs
+@@ -39,12 +39,66 @@ pub struct ResolveOptions {
+ pub fn node_version() -> Option<Version> {
+     static NODE: std::sync::OnceLock<Option<Version>> = std::sync::OnceLock::new();
+     NODE.get_or_init(|| {
++        let cached = node_cache();
++        if let Some((path, identity)) = &cached
++            && let Ok(text) = fs::read_to_string(path)
++            && let Some((id, version)) = text.split_once('\n')
++            && id == identity
++        {
++            return Version::parse(version.trim());
++        }
+         let out = std::process::Command::new("node").arg("--version").output().ok()?;
+-        Version::parse(String::from_utf8_lossy(&out.stdout).trim())
++        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
++        let version = Version::parse(&text);
++        if let (Some((path, identity)), Some(_)) = (&cached, &version) {
++            let _ = fs::create_dir_all(path.parent().unwrap());
++            let _ = crate::json::write_atomic(path, format!("{identity}\n{text}\n").as_bytes());
++        }
++        version
+     })
+     .clone()
+ }
+ 
++/// Where Kite caches `node --version`, set from the store before installing.
++pub static CACHE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
++
++/// The cache file and the identity of the `node` that PATH finds: its real
++/// path, device, inode, size, mtime and ctime (a replaced binary always
++/// gets a new ctime). Only a real binary named `node` is cached: version
++/// managers' shims (volta-shim, asdf scripts) pick a version per project.
++fn node_cache() -> Option<(std::path::PathBuf, String)> {
++    use std::io::Read;
++    use std::os::unix::fs::MetadataExt;
++    let dir = CACHE_DIR.get()?;
++    let path = std::env::var_os("PATH")?;
++    let found = std::env::split_paths(&path).map(|d| d.join("node")).find(|c| {
++        fs::metadata(c).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
++    })?;
++    let real = fs::canonicalize(&found).ok()?;
++    if real.file_name()? != "node" {
++        return None;
++    }
++    let mut magic = [0u8; 4];
++    fs::File::open(&real).ok()?.read_exact(&mut magic).ok()?;
++    let native = magic == *b"\x7fELF" || magic == [0xcf, 0xfa, 0xed, 0xfe] || magic == [0xca, 0xfe, 0xba, 0xbe];
++    if !native {
++        return None;
++    }
++    let m = fs::metadata(&real).ok()?;
++    let identity = format!(
++        "{} {} {} {} {}.{} {}.{}",
++        real.display(),
++        m.dev(),
++        m.ino(),
++        m.len(),
++        m.mtime(),
++        m.mtime_nsec(),
++        m.ctime(),
++        m.ctime_nsec()
++    );
++    Some((dir.join("node-version"), identity))
++}
++
+ /// Normalises `--before` to the registry's `time` format so the strings
+ /// compare chronologically.
+ fn normalize_before(before: &str) -> Result<String, String> {
+@@ -80,13 +134,42 @@ fn normalize_before(before: &str) -> Result<String, String> {
+ /// every package folder is listed in it, and every listed package was found.
+ /// Names starting with `.` and plain files are ignored.
+ pub fn hidden_lockfile_current(project: &std::path::Path, hidden: &std::path::Path) -> bool {
++    hidden_lockfile_load(project, hidden).is_some()
++}
++
++/// The hidden lockfile (parsed, and its text) when it describes node_modules.
++pub fn hidden_lockfile_load(project: &std::path::Path, hidden: &std::path::Path) -> Option<(Lockfile, String)> {
+     use std::collections::HashSet;
+-    use std::path::{Path, PathBuf};
++    
+     let Ok(lock_time) = fs::metadata(hidden).and_then(|m| m.modified()) else {
+-        return false;
++        return None;
+     };
+-    let Ok(data) = Lockfile::read(hidden) else { return false };
++    let Ok(text) = fs::read_to_string(hidden) else { return None };
++    let Ok(data) = Lockfile::parse(&text) else { return None };
+     let listed: HashSet<String> = data.entries.iter().map(|e| e.path.clone()).collect();
++    if fresh_walk(project, lock_time, &listed) { Some((data, text)) } else { None }
++}
++
++/// The freshness walk of `hidden_lockfile_current` against a known set of
++/// listed locations (no JSON parse).
++pub fn hidden_fresh_with(
++    project: &std::path::Path,
++    hidden: &std::path::Path,
++    listed: &std::collections::HashSet<String>,
++) -> bool {
++    let Ok(lock_time) = fs::metadata(hidden).and_then(|m| m.modified()) else {
++        return false;
++    };
++    fresh_walk(project, lock_time, listed)
++}
++
++fn fresh_walk(
++    project: &std::path::Path,
++    lock_time: std::time::SystemTime,
++    listed: &std::collections::HashSet<String>,
++) -> bool {
++    use std::collections::HashSet;
++    use std::path::{Path, PathBuf};
+     let root = match fs::canonicalize(project) {
+         Ok(r) => r,
+         Err(_) => return false,
+@@ -158,7 +241,7 @@ pub fn hidden_lockfile_current(project: &std::path::Path, hidden: &std::path::Pa
+         &root.join("node_modules"),
+         &root,
+         lock_time,
+-        &listed,
++        listed,
+         &mut seen,
+         &rel,
+         0,
+@@ -169,9 +252,18 @@ pub fn hidden_lockfile_current(project: &std::path::Path, hidden: &std::path::Pa
+ }
+ 
+ pub fn run(opts: ResolveOptions) -> Result<(), String> {
++    let _ = CACHE_DIR.set(opts.ci.store.clone());
++    let started = std::time::Instant::now();
+     // Fail on configuration errors before package.json or the lockfile change.
+     install::network_concurrency()?;
+     let dir = opts.ci.dir.clone();
++    let plain = opts.add.is_empty() && opts.rm.is_empty() && opts.update.is_none() && !opts.lockfile_only && opts.before.is_none();
++    if plain {
++        if crate::fastpath::check(&opts.ci, started)? {
++            return Ok(());
++        }
++        crate::fastpath::forget(&opts.ci);
++    }
+     let project = dir.to_string_lossy().trim_end_matches('/').to_string();
+     let pkg_path = dir.join("package.json");
+     let pkg_text = fs::read_to_string(&pkg_path).map_err(|e| format!("cannot read {}: {e}", pkg_path.display()))?;
+@@ -261,6 +353,14 @@ pub fn run(opts: ResolveOptions) -> Result<(), String> {
+     let style = crate::json::Style::detect(&fs::read_to_string(&pkg_path).unwrap_or_default());
+     let text = save::lockfile_text(&b.t, lock.as_ref().map(|l| &l.raw), &style);
+     let changed = fs::read_to_string(&lock_path).map(|old| old != text).unwrap_or(true);
++    // Unchanged lockfile and no requests: this tree is exactly the one npm
++    // ci's validation would build from it, so reify reuses it instead of
++    // parsing the lockfile again and building the same tree a second time.
++    let plain_lock = opts.add.is_empty() && opts.rm.is_empty() && opts.update.is_none() && lock_path.exists();
++    let prebuilt = match (&lock, changed, plain_lock) {
++        (Some(l), false, true) => Some(ideal_flags_of(&b, l)?),
++        _ => None,
++    };
+     if changed {
+         crate::json::write_atomic(&lock_path, text.as_bytes()).map_err(|e| format!("{}: {e}", lock_path.display()))?;
+     }
+@@ -284,11 +384,76 @@ pub fn run(opts: ResolveOptions) -> Result<(), String> {
+     } else {
+         "install"
+     };
+-    install::reify(
+-        &opts.ci,
+-        install::Mode::Incremental { root_scripts, command },
+-        lock.as_ref(),
+-    )
++    let reuse_lock = matches!((&prebuilt, &lock), (Some(_), Some(_)));
++    match (prebuilt, lock) {
++        (Some(flags), Some(l)) => install::reify_with(
++            &opts.ci,
++            install::Mode::Incremental { root_scripts, command },
++            None,
++            Some((l, flags)),
++        )?,
++        (_, lock) => install::reify(
++            &opts.ci,
++            install::Mode::Incremental { root_scripts, command },
++            lock.as_ref(),
++        )?,
++    }
++    let _ = reuse_lock;
++    if plain && !changed && registry::REQUESTS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
++        crate::fastpath::record(&opts.ci, &pkg_text, &text);
++    }
++    Ok(())
++}
++
++/// `ci_ideal_flags` with a cache in the store: the result is a pure function
++/// of package.json, package-lock.json and the Kite version as long as the
++/// tree was built without registry metadata, which is the only case cached.
++pub fn ci_ideal_flags_cached(
++    dir: &std::path::Path,
++    lock_text: &str,
++    lock: &Lockfile,
++    store: &std::path::Path,
++) -> Result<std::collections::HashMap<String, NodeFlags>, String> {
++    use sha2::{Digest, Sha256};
++    let pkg = fs::read(dir.join("package.json")).unwrap_or_default();
++    let mut h = Sha256::new();
++    h.update(env!("CARGO_PKG_VERSION").as_bytes());
++    h.update([0]);
++    h.update(Sha256::digest(&pkg));
++    // Link targets inside the project are read from disk by the builder.
++    for e in &lock.entries {
++        if !e.is_root() && !e.in_node_modules() && !e.link {
++            h.update(e.path.as_bytes());
++            h.update(Sha256::digest(fs::read(dir.join(&e.path).join("package.json")).unwrap_or_default()));
++        }
++    }
++    h.update(Sha256::digest(lock_text.as_bytes()));
++    let id: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
++    let path = store.join("ci-flags").join(&id[..40]);
++    if let Ok(text) = fs::read_to_string(&path) {
++        let mut out = std::collections::HashMap::new();
++        for line in text.lines() {
++            let Some((loc, bits)) = line.rsplit_once('\t') else { continue };
++            let b: u8 = bits.parse().unwrap_or(0);
++            out.insert(
++                loc.to_string(),
++                NodeFlags { dev: b & 1 != 0, optional: b & 2 != 0, dev_optional: b & 4 != 0, peer: b & 8 != 0 },
++            );
++        }
++        return Ok(out);
++    }
++    let before = registry::REQUESTS.load(std::sync::atomic::Ordering::Relaxed);
++    let flags = ci_ideal_flags(dir, lock, store)?;
++    if registry::REQUESTS.load(std::sync::atomic::Ordering::Relaxed) == before {
++        let mut text = String::new();
++        for (loc, f) in &flags {
++            let b = f.dev as u8 | (f.optional as u8) << 1 | (f.dev_optional as u8) << 2 | (f.peer as u8) << 3;
++            text.push_str(&format!("{loc}\t{b}\n"));
++        }
++        let _ = fs::create_dir_all(path.parent().unwrap());
++        let _ = crate::json::write_atomic(&path, text.as_bytes());
++    }
++    Ok(flags)
+ }
+ 
+ /// Dependency flags of one lockfile location, as npm ci computes them.
+@@ -320,6 +485,15 @@ pub fn ci_ideal_flags(
+     b.apply_requests(&Requests::default())?;
+     b.build_deps()?;
+     b.finish()?;
++    ideal_flags_of(&b, lock)
++}
++
++/// validate-lockfile.js against the built ideal tree, and the dependency
++/// flags it computed.
++fn ideal_flags_of(
++    b: &Builder,
++    lock: &Lockfile,
++) -> Result<std::collections::HashMap<String, NodeFlags>, String> {
+     let mut locked: std::collections::HashMap<&str, Option<&str>> = std::collections::HashMap::new();
+     for e in &lock.entries {
+         locked.insert(e.path.as_str(), e.version.as_deref());
+diff --git a/src/resolve/registry.rs b/src/resolve/registry.rs
+index 4aa8e88..4b99706 100644
+--- a/src/resolve/registry.rs
++++ b/src/resolve/registry.rs
+@@ -41,6 +41,9 @@ const WORKERS: usize = 24;
+ /// npm's HTTP cache, a copy younger than that is used without a request.
+ const FRESH_SECS: u64 = 300;
+ 
++/// Packuments asked for in this process (fetched or from the cache).
++pub static REQUESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
+ pub fn packument_url(name: &str) -> String {
+     format!("{}{}", fetch::REGISTRY, name.replace('/', "%2f"))
+ }
+@@ -147,6 +150,7 @@ impl Registry {
+     }
+ 
+     fn enqueue(&self, name: &str, front: bool) {
++        REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         if self.shared.done.lock().unwrap().contains_key(name) {
+             return;
+         }
+diff --git a/src/resolve/tree.rs b/src/resolve/tree.rs
+index e56922e..a3e7225 100644
+--- a/src/resolve/tree.rs
++++ b/src/resolve/tree.rs
+@@ -206,46 +206,53 @@ impl Tree {
+         for e in std::mem::take(&mut self.nodes[id].edges_out) {
+             self.edges[e].detached = true;
+         }
+-        let pkg = self.nodes[id].package.clone();
+-        let deps = |field: &str| -> Vec<(String, String)> {
+-            pkg.get(field)
+-                .and_then(Value::as_object)
+-                .map(|m| {
+-                    m.iter()
+-                        .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
+-                        .collect()
+-                })
+-                .unwrap_or_default()
+-        };
+-        let peer_meta = pkg.get("peerDependenciesMeta").and_then(Value::as_object);
+-        let is_optional_peer = |name: &str| {
+-            peer_meta
+-                .and_then(|m| m.get(name))
+-                .and_then(|v| v.get("optional"))
+-                .and_then(Value::as_bool)
+-                == Some(true)
+-        };
+-        let peers = deps("peerDependencies");
+-        for (name, spec) in &peers {
+-            if !is_optional_peer(name) {
+-                self.add_edge(id, EdgeType::Peer, name, spec);
++        // Collect the edges first (borrowing the package), then add them.
++        let mut plan: Vec<(EdgeType, String, String)> = Vec::new();
++        {
++            let pkg = &self.nodes[id].package;
++            let deps = |field: &str| -> Vec<(String, String)> {
++                pkg.get(field)
++                    .and_then(Value::as_object)
++                    .map(|m| {
++                        m.iter()
++                            .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
++                            .collect()
++                    })
++                    .unwrap_or_default()
++            };
++            let peer_meta = pkg.get("peerDependenciesMeta").and_then(Value::as_object);
++            let is_optional_peer = |name: &str| {
++                peer_meta
++                    .and_then(|m| m.get(name))
++                    .and_then(|v| v.get("optional"))
++                    .and_then(Value::as_bool)
++                    == Some(true)
++            };
++            let peers = deps("peerDependencies");
++            for (name, spec) in &peers {
++                if !is_optional_peer(name) {
++                    plan.push((EdgeType::Peer, name.clone(), spec.clone()));
++                }
+             }
+-        }
+-        for (name, spec) in &peers {
+-            if is_optional_peer(name) {
+-                self.add_edge(id, EdgeType::PeerOptional, name, spec);
++            for (name, spec) in peers {
++                if is_optional_peer(&name) {
++                    plan.push((EdgeType::PeerOptional, name, spec));
++                }
+             }
+-        }
+-        for (name, spec) in deps("dependencies") {
+-            self.add_edge(id, EdgeType::Prod, &name, &spec);
+-        }
+-        for (name, spec) in deps("optionalDependencies") {
+-            self.add_edge(id, EdgeType::Optional, &name, &spec);
+-        }
+-        if load_dev {
+-            for (name, spec) in deps("devDependencies") {
+-                self.add_edge(id, EdgeType::Dev, &name, &spec);
++            for (name, spec) in deps("dependencies") {
++                plan.push((EdgeType::Prod, name, spec));
++            }
++            for (name, spec) in deps("optionalDependencies") {
++                plan.push((EdgeType::Optional, name, spec));
+             }
++            if load_dev {
++                for (name, spec) in deps("devDependencies") {
++                    plan.push((EdgeType::Dev, name, spec));
++                }
++            }
++        }
++        for (ty, name, spec) in plan {
++            self.add_edge(id, ty, &name, &spec);
+         }
+         self.all_dirty = true;
+     }
+diff --git a/src/store.rs b/src/store.rs
+index 3980301..c4d7c9d 100644
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -66,6 +66,11 @@ impl Store {
+         self.entries_dir().join(integrity.store_key())
+     }
+ 
++    /// Whether a complete entry exists (it may still fail verification).
++    pub fn has(&self, integrity: &Integrity) -> bool {
++        self.entry_dir(integrity).join("index").exists()
++    }
++
+     /// Returns the stored package, downloading and verifying it first if
+     /// needed. A stored entry whose files no longer match its index (edited
+     /// through a hard link, for example) is discarded and fetched again.
+@@ -299,8 +304,20 @@ struct IndexedFile {
+ }
+ 
+ /// Every file is still the one that was unpacked: same type, mode, size
+-/// and modification time.
++/// and modification time. On Linux each file is looked up relative to an
++/// open descriptor of the package folder (`fstatat`), so the kernel walks
++/// only the path inside the package, not the whole absolute store path.
+ fn verify(package: &Path, files: &[IndexedFile]) -> bool {
++    // Measurement-only knob: the unsafe lower bound (no validation at all).
++    if std::env::var_os("KITE_NO_VERIFY_UNSAFE").is_some() {
++        return true;
++    }
++    #[cfg(target_os = "linux")]
++    {
++        if std::env::var_os("KITE_VERIFY_PATHS").is_none() {
++            return verify_at(package, files);
++        }
++    }
+     files
+         .iter()
+         .all(|f| match fs::symlink_metadata(package.join(&f.file.path)) {
+@@ -314,6 +331,36 @@ fn verify(package: &Path, files: &[IndexedFile]) -> bool {
+         })
+ }
+ 
++#[cfg(target_os = "linux")]
++fn verify_at(package: &Path, files: &[IndexedFile]) -> bool {
++    use std::os::unix::ffi::OsStrExt;
++    let Ok(c) = std::ffi::CString::new(package.as_os_str().as_bytes()) else {
++        return false;
++    };
++    // SAFETY: c is a valid NUL-terminated path.
++    let fd = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) };
++    if fd < 0 {
++        return false;
++    }
++    let mut buf: Vec<u8> = Vec::with_capacity(256);
++    let ok = files.iter().all(|f| {
++        buf.clear();
++        buf.extend_from_slice(f.file.path.as_bytes());
++        buf.push(0);
++        // SAFETY: zeroed stat is a valid out-parameter; fd is open; buf is NUL-terminated.
++        let mut st: libc::stat = unsafe { std::mem::zeroed() };
++        let rc = unsafe { libc::fstatat(fd, buf.as_ptr() as *const libc::c_char, &mut st, libc::AT_SYMLINK_NOFOLLOW) };
++        rc == 0
++            && st.st_mode & libc::S_IFMT == libc::S_IFREG
++            && st.st_mode & 0o7777 == f.file.mode
++            && st.st_size as u64 == f.size
++            && mtime_matches((st.st_mtime, st.st_mtime_nsec), f.mtime)
++    });
++    // SAFETY: fd is owned here.
++    unsafe { libc::close(fd) };
++    ok
++}
++
+ /// Docker image layers may keep modification times only to the second, so a
+ /// store carried into the next build step has its nanoseconds zeroed. An edit
+ /// through a node_modules hard link sets a new time, which still differs.

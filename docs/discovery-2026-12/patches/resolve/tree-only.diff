@@ -1,0 +1,275 @@
+diff --git a/src/resolve/tree.rs b/src/resolve/tree.rs
+index e56922e..29fbcc0 100644
+--- a/src/resolve/tree.rs
++++ b/src/resolve/tree.rs
+@@ -5,7 +5,7 @@
+ //! them current with targeted reloads; here every mutation marks the
+ //! affected trees dirty and the next read recomputes them for that tree.
+ 
+-use std::collections::HashSet;
++use std::collections::{HashMap, HashSet};
+ 
+ use serde_json::{Map, Value};
+ 
+@@ -45,6 +45,8 @@ pub struct Edge {
+     pub to: Option<Id>,
+     pub peer_conflicted: bool,
+     pub detached: bool,
++    /// Tree generation at which `to` was last computed.
++    pub generation: u64,
+ }
+ 
+ #[derive(Clone, Debug, Default)]
+@@ -59,6 +61,8 @@ pub struct Node {
+     pub fs_parent: Option<Id>,
+     /// Insertion-ordered children keyed by lowercased name.
+     pub children: Vec<(String, Id)>,
++    /// The same, as a lookup index.
++    pub child_index: HashMap<String, Id>,
+     pub fs_children: Vec<Id>,
+     pub is_link: bool,
+     pub target: Option<Id>,
+@@ -82,12 +86,24 @@ pub struct Tree {
+     pub root: Id,
+     dirty: HashSet<Id>,
+     all_dirty: bool,
++    /// Bumped on every structural change; edges resolve lazily against it.
++    generation: u64,
+ }
+ 
+ fn key(name: &str) -> String {
+     name.to_lowercase()
+ }
+ 
++/// `key(name)` without allocating when the name has no uppercase ASCII and
++/// no non-ASCII characters (every modern npm name).
++fn key_cow(name: &str) -> std::borrow::Cow<'_, str> {
++    if name.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
++        std::borrow::Cow::Borrowed(name)
++    } else {
++        std::borrow::Cow::Owned(key(name))
++    }
++}
++
+ pub fn join(base: &str, rel: &str) -> String {
+     if base.is_empty() {
+         rel.to_string()
+@@ -128,6 +144,7 @@ impl Tree {
+             root: 0,
+             dirty: HashSet::new(),
+             all_dirty: true,
++            generation: 1,
+         };
+         let name = root_path.rsplit('/').next().unwrap_or("").to_string();
+         let root = tree.add_node(NewNode {
+@@ -164,7 +181,10 @@ impl Tree {
+             ..Default::default()
+         });
+         self.load_deps(id, n.load_dev);
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+         id
+     }
+ 
+@@ -195,7 +215,10 @@ impl Tree {
+             extraneous: true,
+             ..Default::default()
+         });
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+         id
+     }
+ 
+@@ -247,7 +270,10 @@ impl Tree {
+                 self.add_edge(id, EdgeType::Dev, &name, &spec);
+             }
+         }
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+     }
+ 
+     fn add_edge(&mut self, from: Id, ty: EdgeType, name: &str, spec: &str) {
+@@ -271,6 +297,7 @@ impl Tree {
+             to: None,
+             peer_conflicted: false,
+             detached: false,
++            generation: 0,
+         });
+         self.nodes[from].edges_out.push(id);
+     }
+@@ -278,12 +305,7 @@ impl Tree {
+     // ----- structure ----------------------------------------------------
+ 
+     pub fn child(&self, parent: Id, name: &str) -> Option<Id> {
+-        let k = key(name);
+-        self.nodes[parent]
+-            .children
+-            .iter()
+-            .find(|(c, _)| *c == k)
+-            .map(|(_, id)| *id)
++        self.nodes[parent].child_index.get(key_cow(name).as_ref()).copied()
+     }
+ 
+     pub fn children(&self, id: Id) -> Vec<Id> {
+@@ -409,23 +431,38 @@ impl Tree {
+         {
+             self.detach(old);
+         }
+-        self.nodes[parent].children.push((key(&name), id));
++        let k = key(&name);
++        self.nodes[parent].child_index.insert(k.clone(), id);
++        self.nodes[parent].children.push((k, id));
+         self.nodes[id].parent = Some(parent);
+         let new_path = join(&join(&self.nodes[parent].path.clone(), "node_modules"), &name);
+         self.change_path(id, &new_path);
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+     }
+ 
+     pub fn set_fs_parent(&mut self, id: Id, fs_parent: Id) {
+         self.unlink_from_parents(id);
+         self.nodes[fs_parent].fs_children.push(id);
+         self.nodes[id].fs_parent = Some(fs_parent);
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+     }
+ 
+     fn unlink_from_parents(&mut self, id: Id) {
+         if let Some(p) = self.nodes[id].parent.take() {
+-            self.nodes[p].children.retain(|(_, c)| *c != id);
++            let node = &mut self.nodes[p];
++            if let Some(i) = node.children.iter().position(|(_, c)| *c == id) {
++                let (k, _) = node.children.remove(i);
++                if node.child_index.get(&k) == Some(&id) {
++                    node.child_index.remove(&k);
++                }
++            }
++            node.children.retain(|(_, c)| *c != id);
+         }
+         if let Some(p) = self.nodes[id].fs_parent.take() {
+             self.nodes[p].fs_children.retain(|c| *c != id);
+@@ -455,7 +492,10 @@ impl Tree {
+     pub fn detach(&mut self, id: Id) {
+         self.unlink_from_parents(id);
+         // A link's target leaves with it when the link was its only way in.
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+     }
+ 
+     /// Node.replace: `new` takes `old`'s place and children.
+@@ -485,13 +525,19 @@ impl Tree {
+             }
+             (None, None) => {}
+         }
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+     }
+ 
+     // ----- edges ----------------------------------------------------------
+ 
+     pub fn mark_dirty(&mut self) {
+-        self.all_dirty = true;
++        {
++            self.all_dirty = true;
++            self.generation += 1;
++        }
+     }
+ 
+     /// Recomputes every live edge's target and every node's edgesIn.
+@@ -506,9 +552,12 @@ impl Tree {
+             if self.edges[e].detached {
+                 continue;
+             }
+-            let from = self.edges[e].from;
+-            let to = self.resolve(from, &self.edges[e].name.clone());
++            let to = {
++                let edge = &self.edges[e];
++                self.resolve(edge.from, &edge.name)
++            };
+             self.edges[e].to = to;
++            self.edges[e].generation = self.generation;
+             if let Some(t) = to {
+                 self.nodes[t].edges_in.push(e);
+             }
+@@ -518,8 +567,25 @@ impl Tree {
+     }
+ 
+     pub fn edge_to(&mut self, e: EdgeId) -> Option<Id> {
+-        self.refresh();
+-        self.edges[e].to
++        self.lazy_to(e)
++    }
++
++    /// The edge's target as a full `refresh` would compute it, resolving
++    /// only this edge. `edgesIn` stay stale until the next `refresh`.
++    fn lazy_to(&mut self, e: EdgeId) -> Option<Id> {
++        if (!self.all_dirty && self.dirty.is_empty())
++            || self.edges[e].detached
++            || self.edges[e].generation == self.generation
++        {
++            return self.edges[e].to;
++        }
++        let to = {
++            let edge = &self.edges[e];
++            self.resolve(edge.from, &edge.name)
++        };
++        self.edges[e].to = to;
++        self.edges[e].generation = self.generation;
++        to
+     }
+ 
+     pub fn edges_out(&self, id: Id) -> Vec<EdgeId> {
+@@ -527,12 +593,12 @@ impl Tree {
+     }
+ 
+     pub fn edge_out(&self, id: Id, name: &str) -> Option<EdgeId> {
+-        let k = key(name);
++        let k = key_cow(name);
+         self.nodes[id]
+             .edges_out
+             .iter()
+             .copied()
+-            .find(|&e| key(&self.edges[e].name) == k)
++            .find(|&e| key_cow(&self.edges[e].name) == k)
+     }
+ 
+     pub fn edges_in(&mut self, id: Id) -> Vec<EdgeId> {
+@@ -542,12 +608,12 @@ impl Tree {
+ 
+     /// Edge.error === null
+     pub fn edge_valid(&mut self, e: EdgeId) -> bool {
+-        self.refresh();
+-        let edge = self.edges[e].clone();
+-        let Some(to) = edge.to else {
+-            return edge.ty.optional();
++        let to = self.lazy_to(e);
++        let (ty, from) = (self.edges[e].ty, self.edges[e].from);
++        let Some(to) = to else {
++            return ty.optional();
+         };
+-        if edge.ty.peer() && self.nodes[to].parent == Some(edge.from) && !self.is_top(edge.from) {
++        if ty.peer() && self.nodes[to].parent == Some(from) && !self.is_top(from) {
+             return false;
+         }
+         self.satisfied_by(e, to)

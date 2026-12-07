@@ -1,0 +1,293 @@
+diff --git a/src/bins.rs b/src/bins.rs
+index 5f3bc26..582fe1e 100644
+--- a/src/bins.rs
++++ b/src/bins.rs
+@@ -166,9 +166,17 @@ impl<'a> BinLinker<'a> {
+ /// like `readFile(file, 'utf8')`, and replaces it atomically.
+ pub fn fix_bin(path: &Path, umask: u32) -> io::Result<()> {
+     let real = fs::canonicalize(path)?;
+-    link::make_private(&real)?;
+     let mode = 0o777 & !umask;
+-    fs::set_permissions(&real, fs::Permissions::from_mode(mode))?;
++    // A target that already has the mode needs no chmod, so it can keep
++    // sharing its inode with the store (a CRLF fix below writes a new file
++    // and renames it over, which never touches the shared inode).
++    {
++        use std::os::unix::fs::MetadataExt;
++        if fs::symlink_metadata(&real)?.mode() & 0o7777 != mode {
++            link::make_private(&real)?;
++            fs::set_permissions(&real, fs::Permissions::from_mode(mode))?;
++        }
++    }
+     let mut head = vec![0u8; 2048];
+     let n = {
+         use std::io::Read;
+diff --git a/src/install.rs b/src/install.rs
+index edf5811..c173936 100644
+--- a/src/install.rs
++++ b/src/install.rs
+@@ -628,6 +628,20 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+     }
+     mark("clear");
+ 
++    // Build: rebuild.js runs registry dependencies first, then links.
++    let ctx = scripts::Context {
++        command: match mode {
++            Mode::Clean => "ci",
++            Mode::Incremental { command, .. } => command,
++        },
++        node_env_production: opts.omit.dev,
++    };
++    // node_modules/.package-lock.json depends only on the lockfile and the
++    // plan, so its text is built on another thread while packages are linked
++    // and written last (it must stay the newest thing in node_modules).
++    let (outcome, hidden_text) = std::thread::scope(|scope| {
++        let bg = scope.spawn(|| hidden_lockfile_text(dir, &lock, &plan));
++        let outcome = (|| -> Result<(usize, Vec<usize>), String> {
+     let place = |i: usize, pkg: Option<&crate::store::StoredPackage>| -> Result<(), String> {
+         let e = &lock.entries[i];
+         let dest = dir.join(&e.path);
+@@ -788,14 +802,6 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+     }
+ 
+     mark("place");
+-    // Build: rebuild.js runs registry dependencies first, then links.
+-    let ctx = scripts::Context {
+-        command: match mode {
+-            Mode::Clean => "ci",
+-            Mode::Incremental { command, .. } => command,
+-        },
+-        node_env_production: opts.omit.dev,
+-    };
+     let mut deps: Vec<usize> = plan
+         .install
+         .iter()
+@@ -900,8 +906,14 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+     }
+ 
+     mark("bins+scripts");
++            Ok((downloaded, failed))
++        })();
++        (outcome, bg.join().expect("hidden lockfile thread"))
++    });
++    let (downloaded, failed) = outcome?;
+     // A failed optional package is removed with everything only it needed.
+-    if !failed.is_empty() {
++    let failed_any = !failed.is_empty();
++    if failed_any {
+         let graph = Graph::build(&lock.entries);
+         for i in failed {
+             for j in graph.optional_set(i) {
+@@ -919,7 +931,8 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+         plan.install.retain(|i| plan.present.contains(i));
+     }
+ 
+-    write_hidden_lockfile(dir, &lock, &plan).map_err(|e| format!("writing node_modules/.package-lock.json: {e}"))?;
++    let hidden_text = if failed_any { hidden_lockfile_text(dir, &lock, &plan) } else { hidden_text };
++    write_hidden_lockfile(dir, hidden_text).map_err(|e| format!("writing node_modules/.package-lock.json: {e}"))?;
+ 
+     mark("hidden-lock");
+     let any_change = !changed.is_empty() || removed > 0;
+@@ -1020,7 +1033,7 @@ fn relative_path(from_dir: &Path, to: &Path) -> PathBuf {
+ /// top-level keys and a metaFromNode entry for every node in the tree
+ /// except the root, sorted by json-stringify-nice and formatted like the
+ /// root package.json.
+-fn write_hidden_lockfile(dir: &Path, lock: &Lockfile, plan: &Plan) -> Result<(), String> {
++fn hidden_lockfile_text(dir: &Path, lock: &Lockfile, plan: &Plan) -> Result<String, String> {
+     let mut packages = Map::new();
+     for (i, e) in lock.entries.iter().enumerate() {
+         if !plan.present.contains(&i) {
+@@ -1090,18 +1103,19 @@ fn write_hidden_lockfile(dir: &Path, lock: &Lockfile, plan: &Plan) -> Result<(),
+     out.insert("lockfileVersion".into(), Value::from(3));
+     out.insert("requires".into(), Value::Bool(true));
+     out.insert("packages".into(), Value::Object(packages));
++    let style = fs::read_to_string(dir.join("package.json"))
++        .map(|t| json::Style::detect(&t))
++        .unwrap_or_default();
++    Ok(lockmeta::lockfile_text(&Value::Object(out), &style))
++}
++
++fn write_hidden_lockfile(dir: &Path, text: Result<String, String>) -> Result<(), String> {
++    let text = text?;
+     let nm = dir.join("node_modules");
+     if !nm.is_dir() {
+         return Ok(());
+     }
+-    let style = fs::read_to_string(dir.join("package.json"))
+-        .map(|t| json::Style::detect(&t))
+-        .unwrap_or_default();
+-    fs::write(
+-        nm.join(".package-lock.json"),
+-        lockmeta::lockfile_text(&Value::Object(out), &style),
+-    )
+-    .map_err(|e| e.to_string())
++    fs::write(nm.join(".package-lock.json"), text).map_err(|e| e.to_string())
+ }
+ 
+ /// npm-normalize-package-bin mutates the manifest it links bins from, so
+diff --git a/src/lockfile.rs b/src/lockfile.rs
+index 485c33d..ef603ba 100644
+--- a/src/lockfile.rs
++++ b/src/lockfile.rs
+@@ -68,7 +68,7 @@ impl Lockfile {
+ 
+     pub fn parse(text: &str) -> Result<Self, String> {
+         let value: Value = serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
+-        let Value::Object(raw) = value else {
++        let Value::Object(mut raw) = value else {
+             return Err("lockfile is not a JSON object".into());
+         };
+         match raw.get("lockfileVersion").and_then(Value::as_u64) {
+@@ -80,15 +80,18 @@ impl Lockfile {
+             }
+             None => return Err("lockfileVersion is missing".into()),
+         }
+-        let packages = raw
+-            .get("packages")
+-            .and_then(Value::as_object)
+-            .ok_or("lockfile has no \"packages\" object")?;
++        // `packages` moves into the entries (each keeps its own map); every
++        // reader of `raw` skips that key, and shift_remove keeps the order
++        // of the others.
++        let packages = match raw.shift_remove("packages") {
++            Some(Value::Object(p)) => p,
++            _ => return Err("lockfile has no \"packages\" object".into()),
++        };
+         let mut entries = Vec::with_capacity(packages.len());
+         for (path, value) in packages {
+-            let obj = value
+-                .as_object()
+-                .ok_or_else(|| format!("packages[{path:?}] is not an object"))?;
++            let Value::Object(obj) = value else {
++                return Err(format!("packages[{path:?}] is not an object"));
++            };
+             entries.push(parse_entry(path, obj)?);
+         }
+         Ok(Lockfile { raw, entries })
+@@ -122,12 +125,20 @@ fn text(obj: &Map<String, Value>, key: &str) -> Option<String> {
+     obj.get(key).and_then(Value::as_str).map(str::to_string)
+ }
+ 
+-fn parse_entry(path: &str, obj: &Map<String, Value>) -> Result<Entry, String> {
++fn parse_entry(path: String, obj: Map<String, Value>) -> Result<Entry, String> {
++    let obj_ref = &obj;
++    parse_entry_ref(path, obj_ref).map(|mut e| {
++        e.raw = obj;
++        e
++    })
++}
++
++fn parse_entry_ref(path: String, obj: &Map<String, Value>) -> Result<Entry, String> {
+     if path.split('/').any(|part| part == ".." || part == ".") || path.starts_with('/') {
+         return Err(format!("unsafe package location {path:?}"));
+     }
+     Ok(Entry {
+-        path: path.to_string(),
++        path,
+         version: text(obj, "version"),
+         resolved: text(obj, "resolved"),
+         integrity: text(obj, "integrity"),
+@@ -145,7 +156,7 @@ fn parse_entry(path: &str, obj: &Map<String, Value>) -> Result<Entry, String> {
+         dependencies: keys(obj, "dependencies"),
+         optional_dependencies: keys(obj, "optionalDependencies"),
+         peer_dependencies: keys(obj, "peerDependencies"),
+-        raw: obj.clone(),
++        raw: Map::new(),
+     })
+ }
+ 
+diff --git a/src/resolve/tree.rs b/src/resolve/tree.rs
+index e56922e..a3e7225 100644
+--- a/src/resolve/tree.rs
++++ b/src/resolve/tree.rs
+@@ -206,46 +206,53 @@ impl Tree {
+         for e in std::mem::take(&mut self.nodes[id].edges_out) {
+             self.edges[e].detached = true;
+         }
+-        let pkg = self.nodes[id].package.clone();
+-        let deps = |field: &str| -> Vec<(String, String)> {
+-            pkg.get(field)
+-                .and_then(Value::as_object)
+-                .map(|m| {
+-                    m.iter()
+-                        .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
+-                        .collect()
+-                })
+-                .unwrap_or_default()
+-        };
+-        let peer_meta = pkg.get("peerDependenciesMeta").and_then(Value::as_object);
+-        let is_optional_peer = |name: &str| {
+-            peer_meta
+-                .and_then(|m| m.get(name))
+-                .and_then(|v| v.get("optional"))
+-                .and_then(Value::as_bool)
+-                == Some(true)
+-        };
+-        let peers = deps("peerDependencies");
+-        for (name, spec) in &peers {
+-            if !is_optional_peer(name) {
+-                self.add_edge(id, EdgeType::Peer, name, spec);
++        // Collect the edges first (borrowing the package), then add them.
++        let mut plan: Vec<(EdgeType, String, String)> = Vec::new();
++        {
++            let pkg = &self.nodes[id].package;
++            let deps = |field: &str| -> Vec<(String, String)> {
++                pkg.get(field)
++                    .and_then(Value::as_object)
++                    .map(|m| {
++                        m.iter()
++                            .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
++                            .collect()
++                    })
++                    .unwrap_or_default()
++            };
++            let peer_meta = pkg.get("peerDependenciesMeta").and_then(Value::as_object);
++            let is_optional_peer = |name: &str| {
++                peer_meta
++                    .and_then(|m| m.get(name))
++                    .and_then(|v| v.get("optional"))
++                    .and_then(Value::as_bool)
++                    == Some(true)
++            };
++            let peers = deps("peerDependencies");
++            for (name, spec) in &peers {
++                if !is_optional_peer(name) {
++                    plan.push((EdgeType::Peer, name.clone(), spec.clone()));
++                }
+             }
+-        }
+-        for (name, spec) in &peers {
+-            if is_optional_peer(name) {
+-                self.add_edge(id, EdgeType::PeerOptional, name, spec);
++            for (name, spec) in peers {
++                if is_optional_peer(&name) {
++                    plan.push((EdgeType::PeerOptional, name, spec));
++                }
+             }
+-        }
+-        for (name, spec) in deps("dependencies") {
+-            self.add_edge(id, EdgeType::Prod, &name, &spec);
+-        }
+-        for (name, spec) in deps("optionalDependencies") {
+-            self.add_edge(id, EdgeType::Optional, &name, &spec);
+-        }
+-        if load_dev {
+-            for (name, spec) in deps("devDependencies") {
+-                self.add_edge(id, EdgeType::Dev, &name, &spec);
++            for (name, spec) in deps("dependencies") {
++                plan.push((EdgeType::Prod, name, spec));
++            }
++            for (name, spec) in deps("optionalDependencies") {
++                plan.push((EdgeType::Optional, name, spec));
+             }
++            if load_dev {
++                for (name, spec) in deps("devDependencies") {
++                    plan.push((EdgeType::Dev, name, spec));
++                }
++            }
++        }
++        for (ty, name, spec) in plan {
++            self.add_edge(id, ty, &name, &spec);
+         }
+         self.all_dirty = true;
+     }

@@ -1,0 +1,137 @@
+From 2d3bc6005b901b4031c21802512b3c427912f2c1 Mon Sep 17 00:00:00 2001
+From: proto <a@b>
+Date: Mon, 7 Dec 2026 13:05:26 +0000
+Subject: [PATCH 5/6] P9: tree hot path: child index map, no per-lookup
+ lowercase alloc, no edge clones in refresh/edge_valid
+
+---
+ src/resolve/tree.rs | 52 ++++++++++++++++++++++++++++++---------------
+ 1 file changed, 35 insertions(+), 17 deletions(-)
+
+diff --git a/src/resolve/tree.rs b/src/resolve/tree.rs
+index e56922e..f0033b3 100644
+--- a/src/resolve/tree.rs
++++ b/src/resolve/tree.rs
+@@ -5,7 +5,7 @@
+ //! them current with targeted reloads; here every mutation marks the
+ //! affected trees dirty and the next read recomputes them for that tree.
+ 
+-use std::collections::HashSet;
++use std::collections::{HashMap, HashSet};
+ 
+ use serde_json::{Map, Value};
+ 
+@@ -59,6 +59,8 @@ pub struct Node {
+     pub fs_parent: Option<Id>,
+     /// Insertion-ordered children keyed by lowercased name.
+     pub children: Vec<(String, Id)>,
++    /// The same, as a lookup index.
++    pub child_index: HashMap<String, Id>,
+     pub fs_children: Vec<Id>,
+     pub is_link: bool,
+     pub target: Option<Id>,
+@@ -88,6 +90,16 @@ fn key(name: &str) -> String {
+     name.to_lowercase()
+ }
+ 
++/// `key(name)` without allocating when the name has no uppercase ASCII and
++/// no non-ASCII characters (every modern npm name).
++fn key_cow(name: &str) -> std::borrow::Cow<'_, str> {
++    if name.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
++        std::borrow::Cow::Borrowed(name)
++    } else {
++        std::borrow::Cow::Owned(key(name))
++    }
++}
++
+ pub fn join(base: &str, rel: &str) -> String {
+     if base.is_empty() {
+         rel.to_string()
+@@ -278,12 +290,7 @@ impl Tree {
+     // ----- structure ----------------------------------------------------
+ 
+     pub fn child(&self, parent: Id, name: &str) -> Option<Id> {
+-        let k = key(name);
+-        self.nodes[parent]
+-            .children
+-            .iter()
+-            .find(|(c, _)| *c == k)
+-            .map(|(_, id)| *id)
++        self.nodes[parent].child_index.get(key_cow(name).as_ref()).copied()
+     }
+ 
+     pub fn children(&self, id: Id) -> Vec<Id> {
+@@ -409,7 +416,9 @@ impl Tree {
+         {
+             self.detach(old);
+         }
+-        self.nodes[parent].children.push((key(&name), id));
++        let k = key(&name);
++        self.nodes[parent].child_index.insert(k.clone(), id);
++        self.nodes[parent].children.push((k, id));
+         self.nodes[id].parent = Some(parent);
+         let new_path = join(&join(&self.nodes[parent].path.clone(), "node_modules"), &name);
+         self.change_path(id, &new_path);
+@@ -425,7 +434,14 @@ impl Tree {
+ 
+     fn unlink_from_parents(&mut self, id: Id) {
+         if let Some(p) = self.nodes[id].parent.take() {
+-            self.nodes[p].children.retain(|(_, c)| *c != id);
++            let node = &mut self.nodes[p];
++            if let Some(i) = node.children.iter().position(|(_, c)| *c == id) {
++                let (k, _) = node.children.remove(i);
++                if node.child_index.get(&k) == Some(&id) {
++                    node.child_index.remove(&k);
++                }
++            }
++            node.children.retain(|(_, c)| *c != id);
+         }
+         if let Some(p) = self.nodes[id].fs_parent.take() {
+             self.nodes[p].fs_children.retain(|c| *c != id);
+@@ -506,8 +522,10 @@ impl Tree {
+             if self.edges[e].detached {
+                 continue;
+             }
+-            let from = self.edges[e].from;
+-            let to = self.resolve(from, &self.edges[e].name.clone());
++            let to = {
++                let edge = &self.edges[e];
++                self.resolve(edge.from, &edge.name)
++            };
+             self.edges[e].to = to;
+             if let Some(t) = to {
+                 self.nodes[t].edges_in.push(e);
+@@ -527,12 +545,12 @@ impl Tree {
+     }
+ 
+     pub fn edge_out(&self, id: Id, name: &str) -> Option<EdgeId> {
+-        let k = key(name);
++        let k = key_cow(name);
+         self.nodes[id]
+             .edges_out
+             .iter()
+             .copied()
+-            .find(|&e| key(&self.edges[e].name) == k)
++            .find(|&e| key_cow(&self.edges[e].name) == k)
+     }
+ 
+     pub fn edges_in(&mut self, id: Id) -> Vec<EdgeId> {
+@@ -543,11 +561,11 @@ impl Tree {
+     /// Edge.error === null
+     pub fn edge_valid(&mut self, e: EdgeId) -> bool {
+         self.refresh();
+-        let edge = self.edges[e].clone();
+-        let Some(to) = edge.to else {
+-            return edge.ty.optional();
++        let (to, ty, from) = (self.edges[e].to, self.edges[e].ty, self.edges[e].from);
++        let Some(to) = to else {
++            return ty.optional();
+         };
+-        if edge.ty.peer() && self.nodes[to].parent == Some(edge.from) && !self.is_top(edge.from) {
++        if ty.peer() && self.nodes[to].parent == Some(from) && !self.is_top(from) {
+             return false;
+         }
+         self.satisfied_by(e, to)
+-- 
+2.43.0
+

@@ -1,0 +1,38 @@
+From f03a7aed76222299e0be7a75cf29bf6fbb7e7d1f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 14:21:19 +0000
+Subject: [PATCH 3/3] fix gunzip test: a wrong ISIZE is corrupt data; test
+ buffer growth with a multi-member file
+
+---
+ src/gunzip.rs | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/src/gunzip.rs b/src/gunzip.rs
+index ca4de08..277e382 100644
+--- a/src/gunzip.rs
++++ b/src/gunzip.rs
+@@ -133,10 +133,17 @@ mod tests {
+         assert!(gunzip(&junk).is_err());
+         let full = gz(b"hello");
+         assert!(gunzip(&full[..full.len() - 3]).is_err());
+-        let big = vec![7u8; 3 << 20];
+-        let mut lie = gz(&big);
++        // A wrong ISIZE trailer is corrupt data, as in zlib.
++        let mut lie = gz(b"hello");
+         let n = lie.len();
+         lie[n - 4..].copy_from_slice(&10u32.to_le_bytes());
+-        assert_eq!(gunzip(&lie).unwrap(), big);
++        assert!(gunzip(&lie).is_err());
++        // The last member's ISIZE under-sizes the buffer: it grows.
++        let big = vec![7u8; 3 << 20];
++        let mut grow = gz(&big);
++        grow.extend(gz(b"x"));
++        let mut want = big.clone();
++        want.push(b'x');
++        assert_eq!(gunzip(&grow).unwrap(), want);
+     }
+ }
+-- 
+2.43.0
+

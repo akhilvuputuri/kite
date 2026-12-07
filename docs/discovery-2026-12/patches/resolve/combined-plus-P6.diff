@@ -1,0 +1,450 @@
+diff --git a/src/resolve/build.rs b/src/resolve/build.rs
+index 14831f5..bb3961c 100644
+--- a/src/resolve/build.rs
++++ b/src/resolve/build.rs
+@@ -497,20 +497,20 @@ impl<'r> Builder<'r> {
+                 ));
+             }
+             // Warm the cache for what this package will need next.
+-            let mut next: Vec<String> = Vec::new();
++            let mut next: Vec<(String, String)> = Vec::new();
+             for field in ["dependencies", "optionalDependencies", "peerDependencies"] {
+                 if let Some(d) = m.get(field).and_then(Value::as_object) {
+                     for (dep, s) in d {
+-                        let real = match npa::parse(dep, s.as_str().unwrap_or("")) {
+-                            Ok(Spec::Alias { name, .. }) => name,
++                        let s = s.as_str().unwrap_or("");
++                        match npa::parse(dep, s) {
++                            Ok(Spec::Alias { name, .. }) => next.push((name, "*".to_string())),
+                             Ok(Spec::Directory { .. }) | Err(_) => continue,
+-                            Ok(_) => dep.clone(),
+-                        };
+-                        next.push(real);
++                            Ok(_) => next.push((dep.clone(), s.to_string())),
++                        }
+                     }
+                 }
+             }
+-            self.reg.prefetch(next);
++            self.reg.prefetch_hinted(next);
+         }
+         self.manifests.insert(key, result.clone());
+         result
+@@ -697,19 +697,20 @@ impl<'r> Builder<'r> {
+         // Warm the cache only for edges that will be resolved; an in-sync
+         // lockfile needs no registry metadata at all.
+         let root = self.t.root;
+-        let root_names: Vec<String> = self
++        let root_names: Vec<(String, String)> = self
+             .problem_edges(root)
+             .iter()
+             .filter_map(|&e| {
+                 let name = self.t.edges[e].name.clone();
+-                match npa::parse(&name, &self.t.edges[e].spec) {
+-                    Ok(Spec::Alias { name, .. }) => Some(name),
++                let spec = self.t.edges[e].spec.clone();
++                match npa::parse(&name, &spec) {
++                    Ok(Spec::Alias { name, .. }) => Some((name, "*".to_string())),
+                     Ok(Spec::Directory { .. }) | Err(_) => None,
+-                    Ok(_) => Some(name),
++                    Ok(_) => Some((name, spec)),
+                 }
+             })
+             .collect();
+-        self.reg.prefetch(root_names);
++        self.reg.prefetch_hinted(root_names);
+         loop {
+             let Some(node) = self.pop() else {
+                 if self.resolve_links() {
+diff --git a/src/resolve/registry.rs b/src/resolve/registry.rs
+index 560d374..56109c9 100644
+--- a/src/resolve/registry.rs
++++ b/src/resolve/registry.rs
+@@ -29,6 +29,97 @@ struct Shared {
+     /// Signals finished fetches (paired with `done`).
+     finished: Condvar,
+     cache_dir: PathBuf,
++    /// Speculative prefetch (utoo/uv style): when a packument arrives, pick a
++    /// version for each spec that asked for it and queue that version's
++    /// dependencies, so the crawl runs ahead of the builder.
++    speculate: bool,
++    before: Option<String>,
++    /// Specs waiting for a packument that is still being fetched.
++    hints: Mutex<HashMap<String, Vec<String>>>,
++    speculated: Mutex<HashSet<(String, String)>>,
++}
++
++impl Shared {
++    fn enqueue(&self, name: &str, front: bool) {
++        if self.done.lock().unwrap().contains_key(name) {
++            return;
++        }
++        if !self.pending.lock().unwrap().insert(name.to_string()) {
++            if front {
++                // Move an already-queued name to the front.
++                let mut q = self.queue.lock().unwrap();
++                if let Some(i) = q.iter().position(|n| n == name) {
++                    let n = q.remove(i).unwrap();
++                    q.push_front(n);
++                }
++            }
++            return;
++        }
++        let mut q = self.queue.lock().unwrap();
++        if front {
++            q.push_front(name.to_string());
++        } else {
++            q.push_back(name.to_string());
++        }
++        drop(q);
++        self.queued.notify_all();
++    }
++
++    /// Records that `name` is wanted with `spec`; speculates now if the
++    /// packument is already here, else when it arrives.
++    fn hint(&self, name: &str, spec: &str, work: &mut Vec<(Arc<Packument>, String)>) {
++        if !self.speculated.lock().unwrap().insert((name.to_string(), spec.to_string())) {
++            return;
++        }
++        let done = self.done.lock().unwrap();
++        if let Some(r) = done.get(name) {
++            if let Ok(doc) = r {
++                work.push((Arc::clone(doc), spec.to_string()));
++            }
++            return;
++        }
++        self.hints.lock().unwrap().entry(name.to_string()).or_default().push(spec.to_string());
++        drop(done);
++        self.enqueue(name, false);
++    }
++
++    /// Picks a likely version for each (packument, spec) and hints its deps.
++    fn speculate(&self, mut work: Vec<(Arc<Packument>, String)>) {
++        while let Some((doc, spec)) = work.pop() {
++            let name = doc.name.clone().unwrap_or_default();
++            let wanted = match super::npa::parse(&name, &spec) {
++                Ok(super::npa::Spec::Range { range }) => PickSpec::Range(range),
++                Ok(super::npa::Spec::Version { version }) => PickSpec::Version(version),
++                Ok(super::npa::Spec::Tag { tag }) => PickSpec::Tag(tag),
++                _ => continue,
++            };
++            let Ok(m) = pick(&self.before, &doc, &wanted) else { continue };
++            let optional_peer = |dep: &str| {
++                m.get("peerDependenciesMeta")
++                    .and_then(|x| x.get(dep))
++                    .and_then(|x| x.get("optional"))
++                    .and_then(Value::as_bool)
++                    == Some(true)
++            };
++            for field in ["dependencies", "optionalDependencies", "peerDependencies"] {
++                let Some(deps) = m.get(field).and_then(Value::as_object) else { continue };
++                for (dep, s) in deps {
++                    let s = s.as_str().unwrap_or("");
++                    if field == "peerDependencies" && optional_peer(dep) {
++                        continue;
++                    }
++                    match super::npa::parse(dep, s) {
++                        Ok(super::npa::Spec::Alias { name, spec }) => {
++                            let _ = spec;
++                            self.enqueue(&name, false);
++                        }
++                        Ok(super::npa::Spec::Directory { .. }) | Err(_) => {}
++                        Ok(_) => self.hint(dep, s, &mut work),
++                    }
++                }
++            }
++        }
++    }
+ }
+ 
+ pub struct Registry {
+@@ -43,7 +134,10 @@ const WORKERS: usize = 24;
+ const FRESH_SECS: u64 = 300;
+ 
+ pub fn packument_url(name: &str) -> String {
+-    format!("{}{}", fetch::REGISTRY, name.replace('/', "%2f"))
++    // Benchmark hook: KITE_BENCH_REGISTRY points packument requests at a local replay server.
++    static BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
++    let base = BASE.get_or_init(|| std::env::var("KITE_BENCH_REGISTRY").unwrap_or_else(|_| fetch::REGISTRY.to_string()));
++    format!("{}{}", base, name.replace('/', "%2f"))
+ }
+ 
+ fn now_secs() -> u64 {
+@@ -63,6 +157,10 @@ impl Registry {
+                 queued: Condvar::new(),
+                 finished: Condvar::new(),
+                 cache_dir,
++                speculate: std::env::var_os("KITE_NO_SPECULATE").is_none(),
++                before: before.clone(),
++                hints: Mutex::new(HashMap::new()),
++                speculated: Mutex::new(HashSet::new()),
+             }),
+             started: Mutex::new(false),
+             before,
+@@ -165,47 +263,59 @@ impl Registry {
+                         }
+                     };
+                     let result = Registry::load(&shared.cache_dir, &name).map(Arc::new);
+-                    shared.done.lock().unwrap().insert(name.clone(), result);
++                    let mut work = Vec::new();
++                    {
++                        let mut done = shared.done.lock().unwrap();
++                        let specs = shared.hints.lock().unwrap().remove(&name).unwrap_or_default();
++                        if let Ok(doc) = &result {
++                            work = specs.into_iter().map(|s| (Arc::clone(doc), s)).collect();
++                        }
++                        done.insert(name.clone(), result);
++                    }
+                     shared.pending.lock().unwrap().remove(&name);
+                     shared.finished.notify_all();
++                    if shared.speculate && !work.is_empty() {
++                        shared.speculate(work);
++                    }
+                 }
+             });
+         }
+     }
+ 
+     fn enqueue(&self, name: &str, front: bool) {
+-        if self.shared.done.lock().unwrap().contains_key(name) {
+-            return;
+-        }
+-        if !self.shared.pending.lock().unwrap().insert(name.to_string()) {
+-            if front {
+-                // Move an already-queued name to the front.
+-                let mut q = self.shared.queue.lock().unwrap();
+-                if let Some(i) = q.iter().position(|n| n == name) {
+-                    let n = q.remove(i).unwrap();
+-                    q.push_front(n);
+-                }
+-            }
+-            return;
+-        }
+         self.start_workers();
+-        let mut q = self.shared.queue.lock().unwrap();
+-        if front {
+-            q.push_front(name.to_string());
+-        } else {
+-            q.push_back(name.to_string());
+-        }
+-        drop(q);
+-        self.shared.queued.notify_all();
++        self.shared.enqueue(name, front);
+     }
+ 
+     /// Queues `names` for fetching in the background.
++    #[allow(dead_code)]
+     pub fn prefetch(&self, names: impl IntoIterator<Item = String>) {
+         for name in names {
+             self.enqueue(&name, false);
+         }
+     }
+ 
++    /// Queues `(name, spec)` pairs; with speculation on, each spec also
++    /// seeds the transitive crawl.
++    pub fn prefetch_hinted(&self, pairs: Vec<(String, String)>) {
++        self.start_workers();
++        if !self.shared.speculate {
++            for (name, _) in pairs {
++                self.shared.enqueue(&name, false);
++            }
++            return;
++        }
++        let mut work = Vec::new();
++        for (name, spec) in pairs {
++            self.shared.hint(&name, &spec, &mut work);
++        }
++        if !work.is_empty() {
++            // Already-loaded packuments: speculate on a worker, not here.
++            let shared = Arc::clone(&self.shared);
++            thread::spawn(move || shared.speculate(work));
++        }
++    }
++
+     pub fn packument(&self, name: &str) -> Result<Arc<Packument>, String> {
+         self.enqueue(name, true);
+         let mut done = self.shared.done.lock().unwrap();
+@@ -217,97 +327,103 @@ impl Registry {
+         }
+     }
+ 
+-    fn engine_ok(&self, meta: &PickMeta) -> bool {
+-        let Some(engines) = meta.engines.as_ref().and_then(Value::as_object) else {
+-            return true;
+-        };
+-        let check = |want: Option<&Value>, have: Option<Version>| -> bool {
+-            let Some(want) = want.and_then(Value::as_str) else {
+-                return true;
+-            };
+-            let Some(have) = have else { return true };
+-            Range::parse(want).is_some_and(|r| r.satisfies_including_prerelease(&have))
+-        };
+-        check(engines.get("node"), super::node_version()) && check(engines.get("npm"), Version::parse(NPM_VERSION))
++    /// npm-pick-manifest for a registry spec: a tag, an exact version or a
++    /// range. Returns the chosen version's manifest.
++    pub fn pick(&self, packument: &Packument, wanted: &PickSpec) -> Result<Map<String, Value>, String> {
++        pick(&self.before, packument, wanted)
+     }
++}
+ 
+-    fn is_before(&self, times: Option<&HashMap<String, String>>, version: &str) -> bool {
+-        let (Some(before), Some(times)) = (&self.before, times) else {
++fn engine_ok(meta: &PickMeta) -> bool {
++    let Some(engines) = meta.engines.as_ref().and_then(Value::as_object) else {
++        return true;
++    };
++    let check = |want: Option<&Value>, have: Option<Version>| -> bool {
++        let Some(want) = want.and_then(Value::as_str) else {
+             return true;
+         };
+-        match times.get(version) {
+-            Some(t) => t.as_str() <= before.as_str(),
+-            None => true,
+-        }
++        let Some(have) = have else { return true };
++        Range::parse(want).is_some_and(|r| r.satisfies_including_prerelease(&have))
++    };
++    check(engines.get("node"), super::node_version()) && check(engines.get("npm"), Version::parse(NPM_VERSION))
++}
++
++fn is_before(before: &Option<String>, times: Option<&HashMap<String, String>>, version: &str) -> bool {
++    let (Some(before), Some(times)) = (before, times) else {
++        return true;
++    };
++    match times.get(version) {
++        Some(t) => t.as_str() <= before.as_str(),
++        None => true,
+     }
++}
+ 
+-    /// npm-pick-manifest for a registry spec: a tag, an exact version or a
+-    /// range. Returns the chosen version's manifest.
+-    pub fn pick(&self, packument: &Packument, wanted: &PickSpec) -> Result<Map<String, Value>, String> {
+-        let name = packument.name.as_deref().unwrap_or("?");
+-        let tags = &packument.dist_tags;
+-        let times = if self.before.is_some() { packument.times() } else { None };
+-        let get = |v: &str| packument.manifest(v);
+-        let range_text = match wanted {
+-            PickSpec::Tag(tag) => {
+-                let ver = tags
+-                    .get(tag)
+-                    .ok_or_else(|| format!("ETARGET: no dist-tag {tag:?} for {name}"))?;
+-                if self.is_before(times, ver) {
+-                    return get(ver).ok_or_else(|| format!("ETARGET: {name}@{ver} is missing"));
+-                }
+-                format!("<={ver}")
++/// npm-pick-manifest for a registry spec: a tag, an exact version or a
++/// range. Returns the chosen version's manifest.
++pub fn pick(before: &Option<String>, packument: &Packument, wanted: &PickSpec) -> Result<Map<String, Value>, String> {
++    let name = packument.name.as_deref().unwrap_or("?");
++    let tags = &packument.dist_tags;
++    let times = if before.is_some() { packument.times() } else { None };
++    let get = |v: &str| packument.manifest(v);
++    let range_text = match wanted {
++        PickSpec::Tag(tag) => {
++            let ver = tags
++                .get(tag)
++                .ok_or_else(|| format!("ETARGET: no dist-tag {tag:?} for {name}"))?;
++            if is_before(before, times, ver) {
++                return get(ver).ok_or_else(|| format!("ETARGET: {name}@{ver} is missing"));
+             }
+-            PickSpec::Version(v) => {
+-                let clean = Version::parse(v).map(|v| v.to_string()).unwrap_or_else(|| v.clone());
+-                if !self.is_before(times, &clean) {
+-                    return Err(format!("ETARGET: {name}@{v} is newer than --before"));
+-                }
+-                return get(&clean).ok_or_else(|| format!("ETARGET: no version {v} of {name}"));
+-            }
+-            PickSpec::Range(r) => r.clone(),
+-        };
+-        let range_text = if range_text.trim().is_empty() {
+-            "*".to_string()
+-        } else {
+-            range_text
+-        };
+-        let range = Range::parse(&range_text).ok_or_else(|| format!("invalid range {range_text:?} for {name}"))?;
+-        // 1. dist-tags.latest when it qualifies.
+-        if let Some(latest) = tags.get("latest") {
+-            let satisfies = range_text.trim() == "*" || Version::parse(latest).is_some_and(|v| range.satisfies(&v));
+-            if satisfies && packument.has(latest) && self.is_before(times, latest) {
+-                let meta = packument.pick_meta(latest);
+-                if self.engine_ok(&meta) && !deprecated(&meta) {
+-                    return Ok(get(latest).unwrap_or_default());
+-                }
++            format!("<={ver}")
++        }
++        PickSpec::Version(v) => {
++            let clean = Version::parse(v).map(|v| v.to_string()).unwrap_or_else(|| v.clone());
++            if !is_before(before, times, &clean) {
++                return Err(format!("ETARGET: {name}@{v} is newer than --before"));
+             }
++            return get(&clean).ok_or_else(|| format!("ETARGET: no version {v} of {name}"));
+         }
+-        // 2. Otherwise the best candidate.
+-        let candidates: Vec<(Version, &str)> = packument
+-            .versions()
+-            .filter(|v| self.is_before(times, v))
+-            .filter_map(|v| Version::parse(v).map(|parsed| (parsed, v)))
+-            .filter(|(v, _)| range.satisfies(v))
+-            .collect();
+-        if packument.is_empty() {
+-            return Err(format!("ENOVERSIONS: no versions of {name} are available"));
++        PickSpec::Range(r) => r.clone(),
++    };
++    let range_text = if range_text.trim().is_empty() {
++        "*".to_string()
++    } else {
++        range_text
++    };
++    let range = Range::parse(&range_text).ok_or_else(|| format!("invalid range {range_text:?} for {name}"))?;
++    // 1. dist-tags.latest when it qualifies.
++    if let Some(latest) = tags.get("latest") {
++        let satisfies = range_text.trim() == "*" || Version::parse(latest).is_some_and(|v| range.satisfies(&v));
++        if satisfies && packument.has(latest) && is_before(before, times, latest) {
++            let meta = packument.pick_meta(latest);
++            if engine_ok(&meta) && !deprecated(&meta) {
++                return Ok(get(latest).unwrap_or_default());
++            }
+         }
+-        let mut keyed: Vec<((bool, bool, bool), Version, &str)> = candidates
+-            .into_iter()
+-            .map(|(v, raw)| {
+-                let meta = packument.pick_meta(raw);
+-                let engine = self.engine_ok(&meta);
+-                let dep = deprecated(&meta);
+-                ((!dep && engine, engine, !dep), v, raw)
+-            })
+-            .collect();
+-        keyed.sort_by(|(ka, va, _), (kb, vb, _)| kb.cmp(ka).then_with(|| vb.cmp(va)));
+-        keyed
+-            .first()
+-            .and_then(|(_, _, raw)| get(raw))
+-            .ok_or_else(|| format!("ETARGET: no matching version of {name} for {range_text:?}"))
+     }
++    // 2. Otherwise the best candidate.
++    let candidates: Vec<(Version, &str)> = packument
++        .versions()
++        .filter(|v| is_before(before, times, v))
++        .filter_map(|v| Version::parse(v).map(|parsed| (parsed, v)))
++        .filter(|(v, _)| range.satisfies(v))
++        .collect();
++    if packument.is_empty() {
++        return Err(format!("ENOVERSIONS: no versions of {name} are available"));
++    }
++    let mut keyed: Vec<((bool, bool, bool), Version, &str)> = candidates
++        .into_iter()
++        .map(|(v, raw)| {
++            let meta = packument.pick_meta(raw);
++            let engine = engine_ok(&meta);
++            let dep = deprecated(&meta);
++            ((!dep && engine, engine, !dep), v, raw)
++        })
++        .collect();
++    keyed.sort_by(|(ka, va, _), (kb, vb, _)| kb.cmp(ka).then_with(|| vb.cmp(va)));
++    keyed
++        .first()
++        .and_then(|(_, _, raw)| get(raw))
++        .ok_or_else(|| format!("ETARGET: no matching version of {name} for {range_text:?}"))
+ }
+ 
+ fn deprecated(m: &PickMeta) -> bool {

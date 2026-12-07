@@ -1,0 +1,1367 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 71e4af8..abf9641 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -462,6 +462,7 @@ dependencies = [
+  "base64 0.22.1",
+  "flate2",
+  "libc",
++ "libdeflate-sys",
+  "oxc",
+  "serde",
+  "serde_json",
+@@ -477,6 +478,15 @@ version = "0.2.191"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+ 
++[[package]]
++name = "libdeflate-sys"
++version = "1.27.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "aa4661836b2a47449413dab14ff61360085122df4a36739c8f8c9353979a9319"
++dependencies = [
++ "cc",
++]
++
+ [[package]]
+ name = "litemap"
+ version = "0.8.3"
+diff --git a/Cargo.toml b/Cargo.toml
+index 9c1abd2..97d9f63 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -16,6 +16,7 @@ path = "src/main.rs"
+ base64 = "0.22"
+ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+ libc = "0.2"
++libdeflate-sys = "1.27"
+ oxc = { version = "0.158.0", default-features = false, features = ["ast_visit", "codegen", "semantic", "transformer"] }
+ serde = "1"
+ serde_json = { version = "1", features = ["preserve_order"] }
+diff --git a/src/extract.rs b/src/extract.rs
+index 48409b0..da652bd 100644
+--- a/src/extract.rs
++++ b/src/extract.rs
+@@ -12,12 +12,11 @@
+ //!   as node-tar does.
+ 
+ use std::collections::HashSet;
+-use std::fs::{self, File, OpenOptions};
++use std::fs::{self, File};
+ use std::io::{self, Read};
+-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+-use std::path::{Path, PathBuf};
+ 
+-use flate2::read::GzDecoder;
++use std::path::Path;
++
+ 
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct ExtractedFile {
+@@ -63,23 +62,244 @@ pub fn extract_tgz(data: &[u8], dest: &Path, umask: u32) -> io::Result<Vec<Extra
+ /// Unpacks a gzipped tarball read from `input`, then reads `input` to the
+ /// end so that a hash wrapped around it sees every byte.
+ pub fn extract_stream<R: Read>(input: &mut R, dest: &Path, umask: u32) -> io::Result<Vec<ExtractedFile>> {
++    extract_stream_meta(input, dest, umask).map(|(files, _)| files)
++}
++
++/// Size and modification time of an extracted file as written, recorded from
++/// the open file so the store index needs no second `lstat` pass.
++#[derive(Clone, Copy, Debug)]
++pub struct FileMeta {
++    pub size: u64,
++    pub mtime: (i64, i64),
++}
++
++pub fn extract_stream_meta<R: Read>(
++    input: &mut R,
++    dest: &Path,
++    umask: u32,
++) -> io::Result<(Vec<ExtractedFile>, Vec<FileMeta>)> {
+     let files = {
+-        let decoder = GzDecoder::new(&mut *input);
++        let decoder = NpmGz::new(io::BufReader::with_capacity(64 * 1024, &mut *input));
+         let mut archive = tar::Archive::new(decoder);
+         let files = extract_archive(&mut archive, dest, umask)?;
+         let mut decoder = archive.into_inner();
+         io::copy(&mut decoder, &mut io::sink())?;
++        decoder.into_inner().map(|mut rest| io::copy(&mut rest, &mut io::sink()));
+         files
+     };
+     io::copy(input, &mut io::sink())?;
+     Ok(files)
+ }
+ 
+-fn extract_archive<R: Read>(archive: &mut tar::Archive<R>, dest: &Path, umask: u32) -> io::Result<Vec<ExtractedFile>> {
++/// Streaming gunzip with the member rules of `gunzip::gunzip` (Node zlib as
++/// npm uses it): further members are read; trailing input that starts with
++/// a 0 byte is ignored; any other trailing input must be a gzip member.
++struct NpmGz<R: io::BufRead> {
++    member: Option<flate2::bufread::GzDecoder<R>>,
++    done: Option<R>,
++}
++
++impl<R: io::BufRead> NpmGz<R> {
++    fn new(r: R) -> Self {
++        NpmGz {
++            member: Some(flate2::bufread::GzDecoder::new(r)),
++            done: None,
++        }
++    }
++    fn into_inner(self) -> Option<R> {
++        self.done.or(self.member.map(|m| m.into_inner()))
++    }
++}
++
++impl<R: io::BufRead> Read for NpmGz<R> {
++    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        loop {
++            let Some(m) = self.member.as_mut() else { return Ok(0) };
++            let n = m.read(buf)?;
++            if n > 0 || buf.is_empty() {
++                return Ok(n);
++            }
++            let mut inner = self.member.take().unwrap().into_inner();
++            let next = inner.fill_buf()?.first().copied();
++            match next {
++                None | Some(0) => {
++                    self.done = Some(inner);
++                    return Ok(0);
++                }
++                Some(_) => self.member = Some(flate2::bufread::GzDecoder::new(inner)),
++            }
++        }
++    }
++}
++
++/// Unpacks a whole gzipped tarball held in memory: one-shot gunzip into a
++/// reused per-thread buffer, then every file is written straight from that
++/// buffer. With more than `par_min` files, file writes are spread over
++/// threads in chunks of 64 (directories are created first, serially).
++pub fn extract_buffer_meta(
++    tgz: &[u8],
++    dest: &Path,
++    umask: u32,
++    par_min: usize,
++) -> io::Result<(Vec<ExtractedFile>, Vec<FileMeta>)> {
++    thread_local! {
++        static TAR: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
++    }
++    TAR.with_borrow_mut(|tar_bytes| {
++        let r = crate::gunzip::gunzip_into(tgz, tar_bytes).and_then(|()| extract_slice(tar_bytes, dest, umask, par_min));
++        if tar_bytes.capacity() > crate::gunzip::keep() {
++            *tar_bytes = Vec::new();
++        }
++        r
++    })
++}
++
++fn extract_slice(
++    tar_bytes: &[u8],
++    dest: &Path,
++    umask: u32,
++    par_min: usize,
++) -> io::Result<(Vec<ExtractedFile>, Vec<FileMeta>)> {
++    let mut archive = tar::Archive::new(io::Cursor::new(tar_bytes));
++    // Plan: (path, mode, data range) in archive order, with pacote's rules.
++    let mut seen_npmignore: HashSet<String> = HashSet::new();
++    let mut plan: Vec<(String, u32, usize, usize)> = Vec::new();
++    let mut total: u64 = 0;
++    for entry in archive.entries_with_seek()? {
++        let entry = entry?;
++        let kind = entry.header().entry_type();
++        let is_file = matches!(kind, tar::EntryType::Regular | tar::EntryType::Continuous) || kind.as_byte() == b'\0';
++        if !is_file {
++            continue;
++        }
++        let raw = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
++        let mut raw_path = raw.replace('\\', "/");
++        let base = raw_path.rsplit('/').next().unwrap_or("").to_string();
++        if base == ".npmignore" {
++            seen_npmignore.insert(raw_path.clone());
++        } else if base == ".gitignore" {
++            let renamed = format!("{}.npmignore", &raw_path[..raw_path.len() - ".gitignore".len()]);
++            if seen_npmignore.contains(&renamed) {
++                continue;
++            }
++            raw_path = renamed;
++        }
++        let Some(rel) = strip_path(&raw_path) else {
++            continue;
++        };
++        let mode = file_mode(entry.header().mode().unwrap_or(0o644), umask);
++        let size = entry.size();
++        total = total.saturating_add(size);
++        if size > MAX_FILE || total > MAX_PACKAGE {
++            return Err(io::Error::other("package is too large to unpack"));
++        }
++        let start = entry.raw_file_position() as usize;
++        if start.checked_add(size as usize).is_none_or(|end| end > tar_bytes.len()) {
++            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated tar entry"));
++        }
++        plan.push((rel, mode, start, size as usize));
++    }
++    let dir = DirFd::open(dest)?;
++    let dmode = dir_mode(umask);
++    let mut made_dirs: HashSet<String> = HashSet::new();
++    let unique_paths = {
++        let mut names: HashSet<&str> = HashSet::with_capacity(plan.len());
++        plan.iter().all(|(rel, ..)| names.insert(rel.as_str()) && !made_dirs.contains(rel.as_str()))
++    };
++    let parallel = plan.len() > par_min && unique_paths;
++    if parallel {
++        for (rel, ..) in &plan {
++            if let Some((parent, _)) = rel.rsplit_once('/') {
++                ensure_dirs(&dir, parent, dmode, &mut made_dirs)?;
++            }
++        }
++        // A path that is both a file and a folder needs the ordered path.
++        if plan.iter().any(|(rel, ..)| made_dirs.contains(rel.as_str())) {
++            return extract_slice_serial(&dir, dest, tar_bytes, plan, dmode);
++        }
++        let metas: Vec<std::sync::Mutex<Option<FileMeta>>> = plan.iter().map(|_| std::sync::Mutex::new(None)).collect();
++        let next = std::sync::atomic::AtomicUsize::new(0);
++        let failed: std::sync::Mutex<Option<io::Error>> = std::sync::Mutex::new(None);
++        let threads = crate::pool::default_jobs().min(plan.len().div_ceil(64));
++        std::thread::scope(|scope| {
++            for _ in 0..threads {
++                scope.spawn(|| {
++                    loop {
++                        let c = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                        let lo = c * 64;
++                        if lo >= plan.len() || failed.lock().unwrap().is_some() {
++                            return;
++                        }
++                        for k in lo..(lo + 64).min(plan.len()) {
++                            let (rel, mode, start, size) = &plan[k];
++                            match write_slice(&dir, dest, rel, &tar_bytes[*start..start + size], *mode) {
++                                Ok(m) => *metas[k].lock().unwrap() = Some(m),
++                                Err(e) => {
++                                    failed.lock().unwrap().get_or_insert(e);
++                                    return;
++                                }
++                            }
++                        }
++                    }
++                });
++            }
++        });
++        if let Some(e) = failed.into_inner().unwrap() {
++            return Err(e);
++        }
++        let metas = metas.into_iter().map(|m| m.into_inner().unwrap().expect("written")).collect();
++        let files = plan.into_iter().map(|(path, mode, ..)| ExtractedFile { path, mode }).collect();
++        return Ok((files, metas));
++    }
++    extract_slice_serial(&dir, dest, tar_bytes, plan, dmode)
++}
++
++fn extract_slice_serial(
++    dir: &DirFd,
++    dest: &Path,
++    tar_bytes: &[u8],
++    plan: Vec<(String, u32, usize, usize)>,
++    dmode: u32,
++) -> io::Result<(Vec<ExtractedFile>, Vec<FileMeta>)> {
++    let mut made_dirs: HashSet<String> = HashSet::new();
++    let mut files: Vec<ExtractedFile> = Vec::new();
++    let mut metas: Vec<FileMeta> = Vec::new();
++    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
++    for (rel, mode, start, size) in plan {
++        if let Some((parent, _)) = rel.rsplit_once('/') {
++            ensure_dirs(dir, parent, dmode, &mut made_dirs)?;
++        }
++        let meta = write_slice(dir, dest, &rel, &tar_bytes[start..start + size], mode)?;
++        match index.get(&rel) {
++            Some(&at) => metas[at] = meta,
++            None => {
++                index.insert(rel.clone(), files.len());
++                files.push(ExtractedFile { path: rel, mode });
++                metas.push(meta);
++            }
++        }
++    }
++    Ok((files, metas))
++}
++
++fn write_slice(dir: &DirFd, dest: &Path, rel: &str, data: &[u8], mode: u32) -> io::Result<FileMeta> {
++    let mut file = create_file(dir, dest, rel, mode)?;
++    io::Write::write_all(&mut file, data)?;
++    file_meta(&file)
++}
++
++fn extract_archive<R: Read>(
++    archive: &mut tar::Archive<R>,
++    dest: &Path,
++    umask: u32,
++) -> io::Result<(Vec<ExtractedFile>, Vec<FileMeta>)> {
+     archive.set_ignore_zeros(false);
++    let dir = DirFd::open(dest)?;
+     let mut seen_npmignore: HashSet<String> = HashSet::new();
+-    let mut made_dirs: HashSet<PathBuf> = HashSet::new();
++    let mut made_dirs: HashSet<String> = HashSet::new();
+     let mut files: Vec<ExtractedFile> = Vec::new();
++    let mut metas: Vec<FileMeta> = Vec::new();
++    let mut buf: Vec<u8> = Vec::new();
+     let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+     let dmode = dir_mode(umask);
+     let mut total: u64 = 0;
+@@ -108,9 +328,8 @@ fn extract_archive<R: Read>(archive: &mut tar::Archive<R>, dest: &Path, umask: u
+         };
+         let tar_mode = entry.header().mode().unwrap_or(0o644);
+         let mode = file_mode(tar_mode, umask);
+-        let target = dest.join(&rel);
+-        if let Some(parent) = target.parent() {
+-            ensure_dirs(dest, parent, dmode, &mut made_dirs)?;
++        if let Some((parent, _)) = rel.rsplit_once('/') {
++            ensure_dirs(&dir, parent, dmode, &mut made_dirs)?;
+         }
+         // Unpacked bytes are not trusted until the hash is checked, so their
+         // size is bounded: 1 GiB per file, 4 GiB per package.
+@@ -119,79 +338,180 @@ fn extract_archive<R: Read>(archive: &mut tar::Archive<R>, dest: &Path, umask: u
+         if size > MAX_FILE || total > MAX_PACKAGE {
+             return Err(io::Error::other("package is too large to unpack"));
+         }
+-        write_file(&target, &mut (&mut entry).take(MAX_FILE), mode)?;
++        let meta = write_file(&dir, dest, &rel, &mut entry, size, mode, &mut buf)?;
+         match index.get(&rel) {
+             // A later duplicate replaces the content; node-tar keeps the
+             // first file's mode because it does not chmod (noChmod).
+-            Some(_) => {}
++            Some(&at) => metas[at] = meta,
+             None => {
+                 index.insert(rel.clone(), files.len());
+                 files.push(ExtractedFile { path: rel, mode });
++                metas.push(meta);
+             }
+         }
+     }
+-    Ok(files)
++    Ok((files, metas))
++}
++
++/// A directory handle; paths below it are resolved relative to it
++/// (`openat`, `mkdirat`) instead of walking the absolute path every time.
++struct DirFd(std::os::fd::OwnedFd);
++
++fn cpath(rel: &str) -> io::Result<std::ffi::CString> {
++    std::ffi::CString::new(rel).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))
++}
++
++fn cvt(rc: libc::c_int) -> io::Result<libc::c_int> {
++    if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(rc) }
+ }
+ 
+-fn ensure_dirs(root: &Path, dir: &Path, mode: u32, made: &mut HashSet<PathBuf>) -> io::Result<()> {
+-    if dir == root || made.contains(dir) {
++impl DirFd {
++    fn open(path: &Path) -> io::Result<DirFd> {
++        use std::os::fd::FromRawFd;
++        use std::os::unix::ffi::OsStrExt;
++        let c = std::ffi::CString::new(path.as_os_str().as_bytes())?;
++        // SAFETY: valid NUL-terminated path; the fd is owned below.
++        let fd = cvt(unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) })?;
++        Ok(DirFd(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }))
++    }
++    fn raw(&self) -> libc::c_int {
++        use std::os::fd::AsRawFd;
++        self.0.as_raw_fd()
++    }
++    fn mkdir(&self, rel: &str) -> io::Result<()> {
++        let c = cpath(rel)?;
++        // SAFETY: valid dirfd and path.
++        cvt(unsafe { libc::mkdirat(self.raw(), c.as_ptr(), 0o777) }).map(drop)
++    }
++    fn chmod(&self, rel: &str, mode: u32) -> io::Result<()> {
++        let c = cpath(rel)?;
++        // SAFETY: valid dirfd and path.
++        cvt(unsafe { libc::fchmodat(self.raw(), c.as_ptr(), mode as libc::mode_t, 0) }).map(drop)
++    }
++    fn is_dir(&self, rel: &str) -> io::Result<bool> {
++        let c = cpath(rel)?;
++        let mut st: libc::stat = unsafe { std::mem::zeroed() };
++        // SAFETY: valid dirfd, path and out pointer.
++        cvt(unsafe { libc::fstatat(self.raw(), c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) })?;
++        Ok(st.st_mode & libc::S_IFMT == libc::S_IFDIR)
++    }
++    fn unlink(&self, rel: &str) -> io::Result<()> {
++        let c = cpath(rel)?;
++        // SAFETY: valid dirfd and path.
++        cvt(unsafe { libc::unlinkat(self.raw(), c.as_ptr(), 0) }).map(drop)
++    }
++    fn open_file(&self, rel: &str, flags: libc::c_int, mode: u32) -> io::Result<File> {
++        use std::os::fd::FromRawFd;
++        let c = cpath(rel)?;
++        // SAFETY: valid dirfd and path; the fd is owned by the File.
++        let fd = cvt(unsafe {
++            libc::openat(self.raw(), c.as_ptr(), flags | libc::O_WRONLY | libc::O_CLOEXEC, mode as libc::c_uint)
++        })?;
++        Ok(unsafe { File::from_raw_fd(fd) })
++    }
++}
++
++fn ensure_dirs(dir: &DirFd, rel: &str, mode: u32, made: &mut HashSet<String>) -> io::Result<()> {
++    if made.contains(rel) {
+         return Ok(());
+     }
+-    if let Some(parent) = dir.parent()
+-        && parent.starts_with(root)
+-    {
+-        ensure_dirs(root, parent, mode, made)?;
++    if let Some((parent, _)) = rel.rsplit_once('/') {
++        ensure_dirs(dir, parent, mode, made)?;
+     }
+-    match fs::symlink_metadata(dir) {
+-        Ok(meta) if meta.is_dir() => {}
+-        Ok(_) => {
+-            // A file entry earlier in the archive sits where a folder is
+-            // needed now; node-tar replaces it.
+-            fs::remove_file(dir)?;
+-            create_dir(dir, mode)?;
++    // Optimistic mkdir; only an existing path needs a look.
++    match dir.mkdir(rel) {
++        Ok(()) => chmod_new_dir(dir, rel, mode)?,
++        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
++            if !dir.is_dir(rel)? {
++                // A file entry earlier in the archive sits where a folder is
++                // needed now; node-tar replaces it.
++                dir.unlink(rel)?;
++                dir.mkdir(rel)?;
++                chmod_new_dir(dir, rel, mode)?;
++            }
+         }
+-        Err(e) if e.kind() == io::ErrorKind::NotFound => create_dir(dir, mode)?,
+         Err(e) => return Err(e),
+     }
+-    made.insert(dir.to_path_buf());
++    made.insert(rel.to_string());
+     Ok(())
+ }
+ 
+-/// mkdir with npm's directory mode; a chmod is only needed when the
+-/// process umask would not produce that mode by itself.
+-fn create_dir(dir: &Path, mode: u32) -> io::Result<()> {
+-    use std::os::unix::fs::DirBuilderExt;
+-    fs::DirBuilder::new().mode(0o777).create(dir)?;
++/// A chmod is only needed when the process umask would not produce npm's
++/// directory mode by itself.
++fn chmod_new_dir(dir: &DirFd, rel: &str, mode: u32) -> io::Result<()> {
+     if mode != 0o777 & !crate::install::current_umask() {
+-        fs::set_permissions(dir, fs::Permissions::from_mode(mode))?;
++        dir.chmod(rel, mode)?;
+     }
+     Ok(())
+ }
+ 
+-fn write_file(path: &Path, contents: &mut dyn Read, mode: u32) -> io::Result<()> {
+-    let existing = fs::symlink_metadata(path).ok();
+-    if let Some(meta) = &existing
+-        && meta.is_dir()
+-    {
+-        fs::remove_dir_all(path)?;
++/// Writes one file: `O_CREAT|O_EXCL` first (no `lstat`), falling back to
++/// replacing an existing path only for duplicate entries. Small files are
++/// read whole and written with one `write`; larger ones in 1 MiB pieces.
++/// Returns the size and modification time as written, from the open file.
++fn write_file(
++    dir: &DirFd,
++    dest: &Path,
++    rel: &str,
++    entry: &mut dyn Read,
++    size: u64,
++    mode: u32,
++    buf: &mut Vec<u8>,
++) -> io::Result<FileMeta> {
++    const CHUNK: usize = 1 << 20;
++    let mut file = create_file(dir, dest, rel, mode)?;
++    let mut entry = entry.take(MAX_FILE);
++    loop {
++        buf.clear();
++        let want = (size as usize).min(CHUNK).max(1);
++        if buf.capacity() < want {
++            buf.reserve(want);
++        }
++        let n = (&mut entry).take(CHUNK as u64).read_to_end(buf)?;
++        if n == 0 {
++            break;
++        }
++        io::Write::write_all(&mut file, buf)?;
++        if n < CHUNK {
++            break;
++        }
++    }
++    if buf.capacity() > CHUNK {
++        *buf = Vec::new();
+     }
+-    let mut file: File = OpenOptions::new()
+-        .write(true)
+-        .create(true)
+-        .truncate(true)
+-        .mode(mode)
+-        .open(path)?;
+-    io::copy(contents, &mut file)?;
+     // The kernel applies the process umask to `mode`, which already
+-    // includes it, so no chmod is needed. A file that existed keeps its
+-    // first mode (node-tar's noChmod).
+-    Ok(())
++    // includes it, so no chmod is needed.
++    file_meta(&file)
++}
++
++fn create_file(dir: &DirFd, dest: &Path, rel: &str, mode: u32) -> io::Result<File> {
++    match dir.open_file(rel, libc::O_CREAT | libc::O_EXCL, mode) {
++        Ok(f) => Ok(f),
++        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
++            if dir.is_dir(rel)? {
++                fs::remove_dir_all(dest.join(rel))?;
++            }
++            // A file that existed keeps its first mode (node-tar's noChmod).
++            dir.open_file(rel, libc::O_CREAT | libc::O_TRUNC, mode)
++        }
++        Err(e) => Err(e),
++    }
++}
++
++fn file_meta(file: &File) -> io::Result<FileMeta> {
++    use std::os::unix::fs::MetadataExt;
++    let meta = file.metadata()?;
++    Ok(FileMeta {
++        size: meta.len(),
++        mtime: (meta.mtime(), meta.mtime_nsec()),
++    })
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+     use std::io::Write;
++    use std::os::unix::fs::PermissionsExt;
+ 
+     #[test]
+     fn modes() {
+@@ -255,4 +575,35 @@ mod tests {
+         assert_eq!(fs::read(dir.join("src/.npmignore")).unwrap(), b"n");
+         fs::remove_dir_all(&dir).unwrap();
+     }
++
++    /// Gzip edge cases from the verification report, through both the
++    /// buffered and the streaming path:
++    /// KITE_GZ_CASES=<dir of .tgz> cargo test -- --ignored gz_cases --nocapture
++    #[test]
++    #[ignore]
++    fn gz_cases() {
++        let dir = std::env::var("KITE_GZ_CASES").unwrap();
++        let mut names: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
++        names.sort();
++        for p in names {
++            let data = fs::read(&p).unwrap();
++            let mut shown = Vec::new();
++            for buffered in [true, false] {
++                let out = std::env::temp_dir().join(format!("kite-gz-{}-{buffered}", std::process::id()));
++                let _ = fs::remove_dir_all(&out);
++                fs::create_dir_all(&out).unwrap();
++                let r = if buffered {
++                    extract_buffer_meta(&data, &out, 0o022, usize::MAX)
++                } else {
++                    extract_stream_meta(&mut &data[..], &out, 0o022)
++                };
++                shown.push(match r {
++                    Ok((files, _)) => format!("OK {:?}", files.iter().map(|f| f.path.clone()).collect::<Vec<_>>()),
++                    Err(e) => format!("ERR {e}"),
++                });
++                let _ = fs::remove_dir_all(&out);
++            }
++            println!("{:28} buffered: {:40} stream: {}", p.file_name().unwrap().to_string_lossy(), shown[0], shown[1]);
++        }
++    }
+ }
+diff --git a/src/fetch.rs b/src/fetch.rs
+index c945593..ed97dd6 100644
+--- a/src/fetch.rs
++++ b/src/fetch.rs
+@@ -5,7 +5,14 @@ use std::sync::OnceLock;
+ use std::thread;
+ use std::time::Duration;
+ 
++use std::collections::HashMap;
++use std::sync::{Arc, Mutex};
++
+ use ureq::Agent;
++use ureq::config::Config;
++use ureq::http::Uri;
++use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
++use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+ 
+ pub const REGISTRY: &str = "https://registry.npmjs.org/";
+ const MAX_BODY: u64 = 1 << 30;
+@@ -14,7 +21,7 @@ const ATTEMPTS: u32 = 3;
+ fn agent() -> &'static Agent {
+     static AGENT: OnceLock<Agent> = OnceLock::new();
+     AGENT.get_or_init(|| {
+-        Agent::config_builder()
++        let config = Agent::config_builder()
+             .http_status_as_error(false)
+             .timeout_connect(Some(Duration::from_secs(30)))
+             .timeout_recv_body(Some(Duration::from_secs(300)))
+@@ -24,11 +31,61 @@ fn agent() -> &'static Agent {
+             .max_idle_connections(256)
+             .max_idle_connections_per_host(128)
+             .tls_config(bench_tls())
+-            .build()
+-            .into()
++            .build();
++        Agent::with_parts(config, DefaultConnector::default(), SharedResolver)
+     })
+ }
+ 
++/// Resolves each host once per process. ureq asks its resolver before every
++/// request, even when a pooled connection is then reused, so without a cache
++/// every download calls `getaddrinfo`. Concurrent first lookups of one host
++/// wait for a single resolution instead of all querying the resolver.
++#[derive(Debug, Default)]
++struct CachingResolver {
++    inner: DefaultResolver,
++    hosts: Mutex<HashMap<String, Arc<Mutex<Option<ResolvedSocketAddrs>>>>>,
++}
++
++static RESOLVER: OnceLock<CachingResolver> = OnceLock::new();
++
++#[derive(Debug)]
++struct SharedResolver;
++
++impl Resolver for SharedResolver {
++    fn resolve(&self, uri: &Uri, config: &Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
++        RESOLVER.get_or_init(CachingResolver::default).resolve(uri, config, timeout)
++    }
++}
++
++impl CachingResolver {
++    fn resolve(&self, uri: &Uri, config: &Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
++        let key = format!(
++            "{}://{}",
++            uri.scheme_str().unwrap_or(""),
++            uri.authority().map(|a| a.as_str()).unwrap_or("")
++        );
++        let slot = self.hosts.lock().unwrap().entry(key).or_default().clone();
++        let mut cached = slot.lock().unwrap();
++        if let Some(addrs) = cached.as_ref() {
++            return Ok(addrs.clone());
++        }
++        // Failures are not cached: the next request tries again.
++        let addrs = self.inner.resolve(uri, config, timeout)?;
++        *cached = Some(addrs.clone());
++        Ok(addrs)
++    }
++}
++
++/// Starts resolving the registry host in the background so the lookup
++/// overlaps reading the lockfile (Bun does the same).
++pub fn prewarm_dns() {
++    thread::spawn(|| {
++        let config = agent().config().clone();
++        let uri: Uri = REGISTRY.parse().expect("registry URL");
++        let _ = SharedResolver.resolve(&uri, &config, NextTimeout::default());
++    });
++}
++
+ #[derive(Debug)]
+ pub struct HttpError {
+     pub message: String,
+@@ -105,6 +162,11 @@ pub fn get_revalidate(url: &str, accept: &str, etag: Option<&str>) -> Result<Rev
+ /// Opens `url` and returns its body as a stream once the response is 200,
+ /// retrying connection failures, 429 and 5xx like `get`.
+ pub fn open(url: &str) -> Result<Box<dyn Read + Send>, HttpError> {
++    open_sized(url).map(|(body, _)| body)
++}
++
++/// `open`, also returning the response's Content-Length when it has one.
++pub fn open_sized(url: &str) -> Result<(Box<dyn Read + Send>, Option<u64>), HttpError> {
+     let mut last = None;
+     for attempt in 0..ATTEMPTS {
+         if attempt > 0 {
+@@ -122,7 +184,12 @@ pub fn open(url: &str) -> Result<Box<dyn Read + Send>, HttpError> {
+         };
+         let status = response.status().as_u16();
+         if status == 200 {
+-            return Ok(Box::new(response.into_body().into_reader().take(MAX_BODY)));
++            let length = response
++                .headers()
++                .get("content-length")
++                .and_then(|v| v.to_str().ok())
++                .and_then(|v| v.parse::<u64>().ok());
++            return Ok((Box::new(response.into_body().into_reader().take(MAX_BODY)), length));
+         }
+         let error = HttpError {
+             message: format!("GET {url}: HTTP {status}"),
+diff --git a/src/gunzip.rs b/src/gunzip.rs
+new file mode 100644
+index 0000000..f1c41b1
+--- /dev/null
++++ b/src/gunzip.rs
+@@ -0,0 +1,177 @@
++//! One-shot gunzip of a whole tarball held in memory, with libdeflate.
++//!
++//! The output buffer is pre-sized from the gzip ISIZE trailer, so a normal
++//! single-member tarball inflates in one call with no reallocation.
++//!
++//! Member handling follows Node's zlib as npm (minizlib) uses it: after a
++//! member ends, any remaining input whose first byte is not 0 is decoded as
++//! another member (so multi-member files are read whole, and trailing bytes
++//! that are not gzip fail like npm's `Z_DATA_ERROR` "incorrect header
++//! check"), while remaining input starting with a 0 byte is ignored (npm
++//! accepts trailing zero padding).
++
++use std::io;
++
++use libdeflate_sys::{
++    libdeflate_alloc_decompressor, libdeflate_decompressor, libdeflate_free_decompressor,
++    libdeflate_gzip_decompress_ex, libdeflate_result_LIBDEFLATE_BAD_DATA,
++    libdeflate_result_LIBDEFLATE_INSUFFICIENT_SPACE, libdeflate_result_LIBDEFLATE_SUCCESS,
++};
++
++/// Unpacked bytes are not trusted, so growth is bounded (4 GiB per package).
++const MAX_OUT: usize = 4 << 30;
++
++struct Decompressor(*mut libdeflate_decompressor);
++
++impl Drop for Decompressor {
++    fn drop(&mut self) {
++        // SAFETY: allocated by libdeflate_alloc_decompressor and freed once.
++        unsafe { libdeflate_free_decompressor(self.0) }
++    }
++}
++
++/// Output buffers up to this size are kept per unpack thread and reused, so
++/// tarballs do not page-fault a fresh allocation every time
++/// (KITE_KEEP_MB, default 64; only the one-per-core unpack workers use it).
++pub fn keep() -> usize {
++    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *N.get_or_init(|| std::env::var("KITE_KEEP_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64) << 20)
++}
++
++/// A shared pool of download buffers, so reading a tarball into memory
++/// reuses pages instead of faulting in a fresh allocation each time.
++static POOL: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
++
++pub fn take_buffer(len: usize) -> Vec<u8> {
++    let mut pool = POOL.lock().unwrap();
++    if let Some(at) = pool.iter().position(|b| b.capacity() >= len) {
++        let mut b = pool.swap_remove(at);
++        b.clear();
++        return b;
++    }
++    drop(pool);
++    Vec::with_capacity(len)
++}
++
++pub fn return_buffer(b: Vec<u8>) {
++    if b.capacity() <= 8 << 20 {
++        let mut pool = POOL.lock().unwrap();
++        if pool.len() < 96 {
++            pool.push(b);
++        }
++    }
++}
++
++pub fn gunzip(data: &[u8]) -> io::Result<Vec<u8>> {
++    let mut out = Vec::new();
++    gunzip_into(data, &mut out)?;
++    Ok(out)
++}
++
++/// Gunzips `data` into `out` (cleared first, capacity reused).
++pub fn gunzip_into(data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
++    out.clear();
++    // SAFETY: plain allocation; checked for null below.
++    let d = Decompressor(unsafe { libdeflate_alloc_decompressor() });
++    if d.0.is_null() {
++        return Err(io::Error::other("out of memory"));
++    }
++    let hint = if data.len() >= 18 {
++        u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap()) as usize
++    } else {
++        0
++    };
++    let want = hint.clamp(4096, 1 << 30);
++    if out.capacity() < want {
++        out.reserve_exact(want);
++    }
++    let mut input = data;
++    let mut first = true;
++    loop {
++        if !first {
++            match input.first() {
++                None | Some(0) => return Ok(()),
++                Some(_) => {}
++            }
++        }
++        first = false;
++        loop {
++            let avail = out.capacity() - out.len();
++            let mut in_used = 0usize;
++            let mut out_used = 0usize;
++            // SAFETY: input and the spare capacity of `out` are valid for the
++            // lengths given; libdeflate writes at most `avail` bytes.
++            let rc = unsafe {
++                libdeflate_gzip_decompress_ex(
++                    d.0,
++                    input.as_ptr().cast(),
++                    input.len(),
++                    out.as_mut_ptr().add(out.len()).cast(),
++                    avail,
++                    &mut in_used,
++                    &mut out_used,
++                )
++            };
++            #[allow(non_upper_case_globals)]
++            match rc {
++                libdeflate_result_LIBDEFLATE_SUCCESS => {
++                    // SAFETY: libdeflate initialised `out_used` bytes.
++                    unsafe { out.set_len(out.len() + out_used) };
++                    input = &input[in_used..];
++                    break;
++                }
++                libdeflate_result_LIBDEFLATE_INSUFFICIENT_SPACE => {
++                    let want = (out.capacity() * 2).max(1 << 16);
++                    if want > MAX_OUT {
++                        return Err(io::Error::other("package is too large to unpack"));
++                    }
++                    out.reserve_exact(want - out.len());
++                }
++                libdeflate_result_LIBDEFLATE_BAD_DATA => {
++                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid gzip data"));
++                }
++                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "gzip: truncated input")),
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::io::Write;
++
++    fn gz(data: &[u8]) -> Vec<u8> {
++        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
++        e.write_all(data).unwrap();
++        e.finish().unwrap()
++    }
++
++    #[test]
++    fn members_and_trailers() {
++        assert_eq!(gunzip(&gz(b"hello")).unwrap(), b"hello");
++        let mut two = gz(b"hel");
++        two.extend(gz(b"lo"));
++        assert_eq!(gunzip(&two).unwrap(), b"hello");
++        let mut zeros = gz(b"hello");
++        zeros.extend([0u8; 1024]);
++        assert_eq!(gunzip(&zeros).unwrap(), b"hello");
++        let mut junk = gz(b"hello");
++        junk.extend(b"this is not gzip\n");
++        assert!(gunzip(&junk).is_err());
++        let full = gz(b"hello");
++        assert!(gunzip(&full[..full.len() - 3]).is_err());
++        // A wrong ISIZE trailer is corrupt data, as in zlib.
++        let mut lie = gz(b"hello");
++        let n = lie.len();
++        lie[n - 4..].copy_from_slice(&10u32.to_le_bytes());
++        assert!(gunzip(&lie).is_err());
++        // The last member's ISIZE under-sizes the buffer: it grows.
++        let big = vec![7u8; 3 << 20];
++        let mut grow = gz(&big);
++        grow.extend(gz(b"x"));
++        let mut want = big.clone();
++        want.push(b'x');
++        assert_eq!(gunzip(&grow).unwrap(), want);
++    }
++}
+diff --git a/src/install.rs b/src/install.rs
+index edf5811..b3f01ca 100644
+--- a/src/install.rs
++++ b/src/install.rs
+@@ -588,6 +588,9 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+         }
+         integrity_of.insert(i, integrity);
+     }
++    if !unique.is_empty() {
++        crate::fetch::prewarm_dns();
++    }
+     // npm ci empties the root node_modules (keeping the folder itself)
+     // once the lockfile is validated. Link targets' node_modules are not
+     // emptied; their packages are replaced one by one.
+@@ -639,7 +642,10 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+         // Only a real package folder qualifies: through a symlinked package
+         // the path would reach the link target's own node_modules.
+         let nested = dest.join("node_modules");
+-        let is_real_dir = fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir());
++        // `ci` emptied the root node_modules, so nothing can sit at a
++        // location inside it yet (link targets' trees were not emptied).
++        let fresh = mode == Mode::Clean && e.path.starts_with("node_modules/");
++        let is_real_dir = !fresh && fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir());
+         let mut kept = None;
+         let mut kept_in_place = false;
+         if !e.link && is_real_dir && fs::symlink_metadata(&nested).is_ok_and(|m| m.is_dir()) {
+@@ -661,7 +667,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+         let replace = || -> Result<(), String> {
+             if kept_in_place {
+                 remove_contents_except(&dest, "node_modules").map_err(|err| format!("{}: {err}", dest.display()))?;
+-            } else {
++            } else if !fresh {
+                 remove_path(&dest).map_err(|err| format!("{}: {err}", dest.display()))?;
+             }
+             // The old version's bin links and the new one's are recreated,
+@@ -711,16 +717,132 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+     // Downloads wait on the network, not the CPU: keep many in flight
+     // regardless of core count (KITE_NETWORK_CONCURRENCY overrides).
+     let fetch_jobs = network_concurrency;
+-    let stored = pool::map(&unique, fetch_jobs, |(integrity, url)| {
+-        let key = integrity.store_key();
+-        let pkg = store.ensure(integrity, url)?;
++    // On `ci` a nested package is placed as soon as it is stored and its
++    // parent package is placed, instead of waiting for every download.
++    let path_idx: HashMap<&str, usize> = plan
++        .install
++        .iter()
++        .copied()
++        .filter(|i| changed.contains(i) && !lock.entries[*i].link)
++        .map(|i| (lock.entries[i].path.as_str(), i))
++        .collect();
++    let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
++    let mut parent_of: HashMap<usize, usize> = HashMap::new();
++    if mode == Mode::Clean {
++        for (&path, &i) in &path_idx {
++            if depth(path) > 1 && path.starts_with("node_modules/")
++                && let Some(&p) = crate::graph::parent_location(path).and_then(|pp| path_idx.get(pp))
++            {
++                children.entry(p).or_default().push(i);
++                parent_of.insert(i, p);
++            }
++        }
++    }
++    #[derive(Default)]
++    struct Early {
++        placed: HashSet<usize>,
++        claimed: HashSet<usize>,
++        stored: HashMap<String, std::sync::Arc<crate::store::StoredPackage>>,
++    }
++    let early = std::sync::Mutex::new(Early::default());
++    let chain = |start: Vec<usize>| -> Result<(), String> {
++        let mut stack = start;
++        while let Some(i) = stack.pop() {
++            let pkg = {
++                let mut st = early.lock().unwrap();
++                if st.claimed.contains(&i) || !st.placed.contains(&parent_of[&i]) {
++                    continue;
++                }
++                let Some(pkg) = st.stored.get(&integrity_of[&i].store_key()).cloned() else {
++                    continue;
++                };
++                st.claimed.insert(i);
++                pkg
++            };
++            place(i, Some(&pkg))?;
++            early.lock().unwrap().placed.insert(i);
++            if let Some(cs) = children.get(&i) {
++                stack.extend(cs.iter().copied());
++            }
++        }
++        Ok(())
++    };
++    // Network and CPU work are split: `fetch_jobs` download threads read
++    // tarballs up to KITE_STREAM_MIN bytes (default 64 MiB) whole into memory
++    // and hand them to one worker per core (KITE_CPU_WORKERS), which
++    // verifies, unpacks, stores and places them. Larger tarballs are streamed
++    // and unpacked on their download thread.
++    let env_num = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(d);
++    let buffer_max = env_num("KITE_STREAM_MIN", 64 << 20) as u64;
++    let cpu_jobs = env_num("KITE_CPU_WORKERS", pool::default_jobs()).max(1);
++    let on_stored = |key: String, pkg: crate::store::StoredPackage| -> Result<(String, std::sync::Arc<crate::store::StoredPackage>), String> {
++        let pkg = std::sync::Arc::new(pkg);
++        early.lock().unwrap().stored.insert(key.clone(), pkg.clone());
+         for &i in locations.get(&key).map(Vec::as_slice).unwrap_or_default() {
+             if depth(&lock.entries[i].path) == 1 && changed.contains(&i) {
+                 place(i, Some(&pkg))?;
++                early.lock().unwrap().placed.insert(i);
++                if let Some(cs) = children.get(&i) {
++                    chain(cs.clone())?;
++                }
++            } else if parent_of.contains_key(&i) {
++                chain(vec![i])?;
+             }
+         }
+-        Ok::<_, String>((key, pkg))
+-    })?;
++        Ok((key, pkg))
++    };
++    let done: std::sync::Mutex<Vec<(String, std::sync::Arc<crate::store::StoredPackage>)>> = std::sync::Mutex::new(Vec::new());
++    let cpu_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
++    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>)>(cpu_jobs * 2);
++    let rx = std::sync::Mutex::new(rx);
++    let indexes: Vec<usize> = (0..unique.len()).collect();
++    let net_result = std::thread::scope(|scope| {
++        for _ in 0..cpu_jobs {
++            scope.spawn(|| {
++                loop {
++                    let job = rx.lock().unwrap().recv();
++                    let Ok((i, buf)) = job else { return };
++                    // After a failure keep draining so no download blocks.
++                    if cpu_error.lock().unwrap().is_some() {
++                        continue;
++                    }
++                    let (integrity, url) = &unique[i];
++                    let r = store
++                        .store_buffer(integrity, url, &buf)
++                        .and_then(|pkg| on_stored(integrity.store_key(), pkg));
++                    crate::gunzip::return_buffer(buf);
++                    match r {
++                        Ok(entry) => done.lock().unwrap().push(entry),
++                        Err(e) => {
++                            cpu_error.lock().unwrap().get_or_insert(e);
++                        }
++                    }
++                }
++            });
++        }
++        let tx = tx;
++        let r = pool::map(&indexes, fetch_jobs, |&i| {
++            let (integrity, url) = &unique[i];
++            match store.fetch_or_buffer(integrity, url, buffer_max)? {
++                crate::store::Fetched::Stored(pkg) => {
++                    let entry = on_stored(integrity.store_key(), pkg)?;
++                    done.lock().unwrap().push(entry);
++                }
++                crate::store::Fetched::Buffer(buf) => {
++                    tx.send((i, buf)).map_err(|_| "unpack workers stopped".to_string())?;
++                }
++            }
++            Ok::<_, String>(())
++        });
++        drop(tx);
++        r
++    });
++    net_result?;
++    if let Some(e) = cpu_error.into_inner().unwrap() {
++        return Err(e);
++    }
++    let stored = done.into_inner().unwrap();
++    let claimed = early.into_inner().unwrap().claimed;
+     if timing {
+         use std::sync::atomic::Ordering::Relaxed;
+         eprintln!(
+@@ -732,7 +854,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+     }
+     mark("fetch+store");
+     let downloaded = stored.iter().filter(|(_, p)| p.downloaded).count();
+-    let stored: HashMap<String, crate::store::StoredPackage> = stored.into_iter().collect();
++    let stored: HashMap<String, std::sync::Arc<crate::store::StoredPackage>> = stored.into_iter().collect();
+ 
+     // Downloads succeeded: remove what is no longer wanted. On a
+     // case-insensitive filesystem an unwanted `node_modules/FOO` can be the
+@@ -769,7 +891,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+     for &i in plan.install.iter().filter(|i| changed.contains(i)) {
+         let e = &lock.entries[i];
+         let d = depth(&e.path);
+-        if d == 1 && !e.link {
++        if d == 1 && !e.link || claimed.contains(&i) {
+             continue;
+         }
+         if by_depth.len() <= d {
+@@ -782,7 +904,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+             continue;
+         }
+         pool::map(level, opts.jobs * 2, |&i| {
+-            let pkg = integrity_of.get(&i).map(|k| &stored[&k.store_key()]);
++            let pkg = integrity_of.get(&i).map(|k| &*stored[&k.store_key()]);
+             place(i, pkg)
+         })?;
+     }
+diff --git a/src/main.rs b/src/main.rs
+index 54ad127..faa4864 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,9 +1,11 @@
+ mod bins;
++
+ mod build;
+ mod collate;
+ mod config;
+ mod extract;
+ mod fetch;
++mod gunzip;
+ mod graph;
+ mod install;
+ mod integrity;
+diff --git a/src/store.rs b/src/store.rs
+index 3980301..4fb835e 100644
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -21,6 +21,29 @@ use crate::integrity::Integrity;
+ pub struct Store {
+     root: PathBuf,
+     umask: u32,
++    dirs_ready: std::sync::OnceLock<()>,
++}
++
++pub enum Fetched {
++    Stored(StoredPackage),
++    Buffer(Vec<u8>),
++}
++
++enum Body<'a> {
++    Buffer(&'a [u8]),
++    Stream(Box<dyn io::Read + Send>),
++}
++
++/// Files in one tarball above which writes are spread over threads
++/// (KITE_PAR_WRITE_MIN; default: never).
++fn par_min() -> usize {
++    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *N.get_or_init(|| {
++        std::env::var("KITE_PAR_WRITE_MIN")
++            .ok()
++            .and_then(|v| v.parse().ok())
++            .unwrap_or(usize::MAX)
++    })
+ }
+ 
+ pub struct StoredPackage {
+@@ -36,7 +59,11 @@ pub static TAMPERED: AtomicU64 = AtomicU64::new(0);
+ 
+ impl Store {
+     pub fn new(root: PathBuf, umask: u32) -> Store {
+-        Store { root, umask }
++        Store {
++            root,
++            umask,
++            dirs_ready: std::sync::OnceLock::new(),
++        }
+     }
+ 
+     pub fn default_root() -> PathBuf {
+@@ -70,6 +97,15 @@ impl Store {
+     /// needed. A stored entry whose files no longer match its index (edited
+     /// through a hard link, for example) is discarded and fetched again.
+     pub fn ensure(&self, integrity: &Integrity, url: &str) -> Result<StoredPackage, String> {
++        if let Some(pkg) = self.lookup(integrity)? {
++            return Ok(pkg);
++        }
++        self.fetch_and_store(integrity, url)
++    }
++
++    /// Returns the stored package if a valid entry exists (a damaged one is
++    /// discarded first, as `ensure` does).
++    pub fn lookup(&self, integrity: &Integrity) -> Result<Option<StoredPackage>, String> {
+         let dir = self.entry_dir(integrity);
+         // The entry this process inspected, by inode, so a concurrent
+         // process's fresh replacement is never discarded by mistake.
+@@ -80,11 +116,11 @@ impl Store {
+                 // Only entries that were ever hard-linked can have been
+                 // changed through node_modules; clones are copy-on-write.
+                 Some(files) if !dir.join("linked").exists() || verify(&dir.join("package"), &files) => {
+-                    return Ok(StoredPackage {
++                    return Ok(Some(StoredPackage {
+                         dir: dir.join("package"),
+                         files: files.into_iter().map(|f| f.file).collect(),
+                         downloaded: false,
+-                    });
++                    }));
+                 }
+                 // Changed or unreadable: move it aside atomically (another
+                 // process may be linking from it) and fetch it again.
+@@ -103,15 +139,69 @@ impl Store {
+                         && verify(&dir.join("package"), &files)
+                     {
+                         // Replaced by another process meanwhile, and good.
+-                        return Ok(StoredPackage {
++                        return Ok(Some(StoredPackage {
+                             dir: dir.join("package"),
+                             files: files.into_iter().map(|f| f.file).collect(),
+                             downloaded: false,
+-                        });
++                        }));
++                    }
++                }
++            }
++        }
++        Ok(None)
++    }
++
++    /// For the split pipeline: a tarball no larger than `buffer_max` bytes
++    /// is read whole into memory and returned, to be verified and unpacked
++    /// by a CPU worker with `store_buffer`; a larger one is streamed and
++    /// unpacked here, on the download thread.
++    pub fn fetch_or_buffer(&self, integrity: &Integrity, url: &str, buffer_max: u64) -> Result<Fetched, String> {
++        if let Some(pkg) = self.lookup(integrity)? {
++            return Ok(Fetched::Stored(pkg));
++        }
++        fetch::check_registry_url(url)?;
++        if let Ok((body, Some(len))) = fetch::open_sized(url) {
++            if len <= buffer_max {
++                let mut buf = crate::gunzip::take_buffer(len as usize);
++                if io::Read::read_to_end(&mut io::Read::take(body, buffer_max + 1), &mut buf).is_ok()
++                    && buf.len() as u64 == len
++                {
++                    return Ok(Fetched::Buffer(buf));
++                }
++                crate::gunzip::return_buffer(buf);
++            } else {
++                match self.unpack(integrity, url, Body::Stream(body)) {
++                    Ok((dir, files)) => {
++                        return Ok(Fetched::Stored(StoredPackage {
++                            dir,
++                            files,
++                            downloaded: true,
++                        }));
+                     }
++                    Err(Failure::Fatal(e)) => return Err(e),
++                    Err(Failure::Retry(_)) => {}
+                 }
+             }
+         }
++        // Any failure above: the ordinary path with its retries.
++        self.fetch_and_store(integrity, url).map(Fetched::Stored)
++    }
++
++    /// Verifies and unpacks a tarball that was read into memory; falls back
++    /// to downloading again (with retries) if unpacking fails.
++    pub fn store_buffer(&self, integrity: &Integrity, url: &str, buf: &[u8]) -> Result<StoredPackage, String> {
++        match self.unpack(integrity, url, Body::Buffer(buf)) {
++            Ok((dir, files)) => Ok(StoredPackage {
++                dir,
++                files,
++                downloaded: true,
++            }),
++            Err(Failure::Fatal(e)) => Err(e),
++            Err(Failure::Retry(_)) => self.fetch_and_store(integrity, url),
++        }
++    }
++
++    fn fetch_and_store(&self, integrity: &Integrity, url: &str) -> Result<StoredPackage, String> {
+         fetch::check_registry_url(url)?;
+         let mut last = String::new();
+         for attempt in 0..3 {
+@@ -137,58 +227,90 @@ impl Store {
+     /// private temporary folder, which becomes the store entry only after the
+     /// whole tarball matched the lockfile's integrity.
+     fn download(&self, integrity: &Integrity, url: &str) -> Result<(PathBuf, Vec<ExtractedFile>), Failure> {
++        let body = fetch::open(url).map_err(|e| match e.status {
++            Some(s) if s != 408 && s != 429 && s < 500 => Failure::Fatal(e.message),
++            _ => Failure::Retry(e.message),
++        })?;
++        self.unpack(integrity, url, Body::Stream(body))
++    }
++
++    fn unpack(&self, integrity: &Integrity, url: &str, body: Body) -> Result<(PathBuf, Vec<ExtractedFile>), Failure> {
+         let io_err = |e: io::Error| Failure::Retry(format!("{url}: {e}"));
+         let final_dir = self.entry_dir(integrity);
+         let tmp_root = self.root.join("tmp");
+-        fs::create_dir_all(&tmp_root).map_err(io_err)?;
+-        fs::create_dir_all(self.entries_dir()).map_err(io_err)?;
++        // The shared folders are created once per process, not per package.
++        if self.dirs_ready.get().is_none() {
++            fs::create_dir_all(&tmp_root).map_err(io_err)?;
++            fs::create_dir_all(self.entries_dir()).map_err(io_err)?;
++            let _ = self.dirs_ready.set(());
++        }
+         let tmp = tmp_root.join(format!(
+             "{}.{}.{}",
+             integrity.store_key(),
+             std::process::id(),
+             COUNTER.fetch_add(1, Ordering::Relaxed)
+         ));
+-        let _ = fs::remove_dir_all(&tmp);
++        // The name is unique to this process; only a leftover from a
++        // recycled pid needs removing first.
++        if let Err(e) = fs::create_dir(&tmp) {
++            if e.kind() != io::ErrorKind::AlreadyExists {
++                return Err(io_err(e));
++            }
++            let _ = fs::remove_dir_all(&tmp);
++            fs::create_dir(&tmp).map_err(io_err)?;
++        }
+         let cleanup = TmpDir(tmp.clone());
+-        fs::create_dir(&tmp).map_err(io_err)?;
+         let package = tmp.join("package");
+         fs::create_dir(&package).map_err(io_err)?;
+-        fs::set_permissions(
+-            &package,
+-            std::os::unix::fs::PermissionsExt::from_mode(extract::dir_mode(self.umask)),
+-        )
+-        .map_err(io_err)?;
++        if extract::dir_mode(self.umask) != 0o777 & !crate::install::current_umask() {
++            fs::set_permissions(
++                &package,
++                std::os::unix::fs::PermissionsExt::from_mode(extract::dir_mode(self.umask)),
++            )
++            .map_err(io_err)?;
++        }
+         let t0 = std::time::Instant::now();
+-        let body = fetch::open(url).map_err(|e| match e.status {
+-            Some(s) if s != 408 && s != 429 && s < 500 => Failure::Fatal(e.message),
+-            _ => Failure::Retry(e.message),
+-        })?;
+-        let mut hashing = HashingReader {
+-            inner: io::BufReader::with_capacity(256 * 1024, body),
+-            hasher: Some(integrity.hasher()),
+-            bytes: 0,
+-        };
+-        let files = extract::extract_stream(&mut hashing, &package, self.umask).map_err(io_err)?;
+-        let digest = hashing.hasher.take().expect("hasher").finish();
+-        DOWNLOAD_US.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+-        BYTES.fetch_add(hashing.bytes, Ordering::Relaxed);
+-        if !integrity.matches(&digest) {
+-            return Err(Failure::Fatal(format!(
++        let mismatch = || {
++            Failure::Fatal(format!(
+                 "integrity mismatch for {url}: the lockfile expects {}",
+                 integrity.to_sri()
+-            )));
+-        }
++            ))
++        };
++        let (files, metas) = match body {
++            // A buffered tarball is verified before anything is unpacked.
++            Body::Buffer(buf) => {
++                let mut hasher = integrity.hasher();
++                hasher.update(buf);
++                if !integrity.matches(&hasher.finish()) {
++                    return Err(mismatch());
++                }
++                BYTES.fetch_add(buf.len() as u64, Ordering::Relaxed);
++                extract::extract_buffer_meta(buf, &package, self.umask, par_min()).map_err(io_err)?
++            }
++            Body::Stream(body) => {
++                let mut hashing = HashingReader {
++                    inner: io::BufReader::with_capacity(256 * 1024, body),
++                    hasher: Some(integrity.hasher()),
++                    bytes: 0,
++                };
++                let r = extract::extract_stream_meta(&mut hashing, &package, self.umask).map_err(io_err)?;
++                let digest = hashing.hasher.take().expect("hasher").finish();
++                BYTES.fetch_add(hashing.bytes, Ordering::Relaxed);
++                if !integrity.matches(&digest) {
++                    return Err(mismatch());
++                }
++                r
++            }
++        };
++        DOWNLOAD_US.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+         let mut index = Vec::new();
+-        for file in &files {
+-            let meta = fs::symlink_metadata(package.join(&file.path)).map_err(io_err)?;
++        // Size and mtime were taken from each open file right after writing
++        // it; nothing writes to the private tmp folder afterwards.
++        for (file, meta) in files.iter().zip(&metas) {
+             writeln!(
+                 index,
+                 "{:o} {} {}.{} {}",
+-                file.mode,
+-                meta.len(),
+-                meta.mtime(),
+-                meta.mtime_nsec(),
+-                file.path
++                file.mode, meta.size, meta.mtime.0, meta.mtime.1, file.path
+             )
+             .map_err(io_err)?;
+         }

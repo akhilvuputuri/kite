@@ -1,0 +1,343 @@
+From 948ff9ee4d3b99fb3eea5378837fab5ba96e599f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 12:39:14 +0000
+Subject: [PATCH 1/3] idea 3: buffer tarball, verify, one-shot libdeflate
+ gunzip (ISIZE presize, npm member rules), write files from buffer
+
+---
+ Cargo.lock     |  10 ++++
+ Cargo.toml     |   1 +
+ src/extract.rs |  57 ++++++++++++++++++++--
+ src/gunzip.rs  | 127 +++++++++++++++++++++++++++++++++++++++++++++++++
+ src/main.rs    |   1 +
+ src/store.rs   |  18 +++----
+ 6 files changed, 202 insertions(+), 12 deletions(-)
+ create mode 100644 src/gunzip.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 71e4af8..abf9641 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -462,6 +462,7 @@ dependencies = [
+  "base64 0.22.1",
+  "flate2",
+  "libc",
++ "libdeflate-sys",
+  "oxc",
+  "serde",
+  "serde_json",
+@@ -477,6 +478,15 @@ version = "0.2.191"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+ 
++[[package]]
++name = "libdeflate-sys"
++version = "1.27.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "aa4661836b2a47449413dab14ff61360085122df4a36739c8f8c9353979a9319"
++dependencies = [
++ "cc",
++]
++
+ [[package]]
+ name = "litemap"
+ version = "0.8.3"
+diff --git a/Cargo.toml b/Cargo.toml
+index 9c1abd2..97d9f63 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -16,6 +16,7 @@ path = "src/main.rs"
+ base64 = "0.22"
+ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+ libc = "0.2"
++libdeflate-sys = "1.27"
+ oxc = { version = "0.158.0", default-features = false, features = ["ast_visit", "codegen", "semantic", "transformer"] }
+ serde = "1"
+ serde_json = { version = "1", features = ["preserve_order"] }
+diff --git a/src/extract.rs b/src/extract.rs
+index 48409b0..cf69d1e 100644
+--- a/src/extract.rs
++++ b/src/extract.rs
+@@ -75,8 +75,25 @@ pub fn extract_stream<R: Read>(input: &mut R, dest: &Path, umask: u32) -> io::Re
+     Ok(files)
+ }
+ 
++/// Unpacks a whole gzipped tarball held in memory: one-shot gunzip into a
++/// buffer, then each file is written from that buffer in one `write`.
++pub fn extract_buffer(tgz: &[u8], dest: &Path, umask: u32) -> io::Result<Vec<ExtractedFile>> {
++    let tar_bytes = crate::gunzip::gunzip(tgz)?;
++    let mut archive = tar::Archive::new(io::Cursor::new(&tar_bytes[..]));
++    extract_entries(archive.entries_with_seek()?, dest, umask, Some(&tar_bytes))
++}
++
+ fn extract_archive<R: Read>(archive: &mut tar::Archive<R>, dest: &Path, umask: u32) -> io::Result<Vec<ExtractedFile>> {
+     archive.set_ignore_zeros(false);
++    extract_entries(archive.entries()?, dest, umask, None)
++}
++
++fn extract_entries<'a, R: 'a + Read>(
++    entries: tar::Entries<'a, R>,
++    dest: &Path,
++    umask: u32,
++    whole: Option<&[u8]>,
++) -> io::Result<Vec<ExtractedFile>> {
+     let mut seen_npmignore: HashSet<String> = HashSet::new();
+     let mut made_dirs: HashSet<PathBuf> = HashSet::new();
+     let mut files: Vec<ExtractedFile> = Vec::new();
+@@ -84,7 +101,7 @@ fn extract_archive<R: Read>(archive: &mut tar::Archive<R>, dest: &Path, umask: u
+     let dmode = dir_mode(umask);
+     let mut total: u64 = 0;
+ 
+-    for entry in archive.entries()? {
++    for entry in entries {
+         let mut entry = entry?;
+         let kind = entry.header().entry_type();
+         let is_file = matches!(kind, tar::EntryType::Regular | tar::EntryType::Continuous) || kind.as_byte() == b'\0';
+@@ -119,7 +136,16 @@ fn extract_archive<R: Read>(archive: &mut tar::Archive<R>, dest: &Path, umask: u
+         if size > MAX_FILE || total > MAX_PACKAGE {
+             return Err(io::Error::other("package is too large to unpack"));
+         }
+-        write_file(&target, &mut (&mut entry).take(MAX_FILE), mode)?;
++        match whole {
++            Some(buf) => {
++                let start = entry.raw_file_position() as usize;
++                let data = buf
++                    .get(start..start + size as usize)
++                    .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated tar entry"))?;
++                write_file(&target, mode, |f| io::Write::write_all(f, data))?;
++            }
++            None => write_file(&target, mode, |f| io::copy(&mut (&mut entry).take(MAX_FILE), f).map(drop))?,
++        }
+         match index.get(&rel) {
+             // A later duplicate replaces the content; node-tar keeps the
+             // first file's mode because it does not chmod (noChmod).
+@@ -168,7 +194,7 @@ fn create_dir(dir: &Path, mode: u32) -> io::Result<()> {
+     Ok(())
+ }
+ 
+-fn write_file(path: &Path, contents: &mut dyn Read, mode: u32) -> io::Result<()> {
++fn write_file(path: &Path, mode: u32, contents: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+     let existing = fs::symlink_metadata(path).ok();
+     if let Some(meta) = &existing
+         && meta.is_dir()
+@@ -181,7 +207,7 @@ fn write_file(path: &Path, contents: &mut dyn Read, mode: u32) -> io::Result<()>
+         .truncate(true)
+         .mode(mode)
+         .open(path)?;
+-    io::copy(contents, &mut file)?;
++    contents(&mut file)?;
+     // The kernel applies the process umask to `mode`, which already
+     // includes it, so no chmod is needed. A file that existed keeps its
+     // first mode (node-tar's noChmod).
+@@ -255,4 +281,27 @@ mod tests {
+         assert_eq!(fs::read(dir.join("src/.npmignore")).unwrap(), b"n");
+         fs::remove_dir_all(&dir).unwrap();
+     }
++
++    /// Runs the gzip edge cases from the verification report:
++    /// KITE_GZ_CASES=<dir of .tgz> cargo test -- --ignored gz_cases --nocapture
++    #[test]
++    #[ignore]
++    fn gz_cases() {
++        let dir = std::env::var("KITE_GZ_CASES").unwrap();
++        let mut names: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
++        names.sort();
++        for p in names {
++            let out = std::env::temp_dir().join(format!("kite-gz-{}", std::process::id()));
++            let _ = fs::remove_dir_all(&out);
++            fs::create_dir_all(&out).unwrap();
++            let data = fs::read(&p).unwrap();
++            let r = extract_buffer(&data, &out, 0o022);
++            let shown = match r {
++                Ok(files) => format!("OK {:?}", files.iter().map(|f| f.path.clone()).collect::<Vec<_>>()),
++                Err(e) => format!("ERR {e}"),
++            };
++            println!("{:28} {}", p.file_name().unwrap().to_string_lossy(), shown);
++            let _ = fs::remove_dir_all(&out);
++        }
++    }
+ }
+diff --git a/src/gunzip.rs b/src/gunzip.rs
+new file mode 100644
+index 0000000..d91fa59
+--- /dev/null
++++ b/src/gunzip.rs
+@@ -0,0 +1,127 @@
++//! One-shot gunzip of a whole tarball held in memory, with libdeflate.
++//!
++//! The output buffer is pre-sized from the gzip ISIZE trailer, so a normal
++//! single-member tarball inflates in one call with no reallocation.
++//!
++//! Member handling follows Node's zlib as npm (minizlib) uses it: after a
++//! member ends, any remaining input whose first byte is not 0 is decoded as
++//! another member (so multi-member files are read whole, and trailing bytes
++//! that are not gzip fail like npm's `Z_DATA_ERROR` "incorrect header
++//! check"), while remaining input starting with a 0 byte is ignored (npm
++//! accepts trailing zero padding).
++
++use std::io;
++
++use libdeflate_sys::{
++    libdeflate_alloc_decompressor, libdeflate_decompressor, libdeflate_free_decompressor,
++    libdeflate_gzip_decompress_ex, libdeflate_result_LIBDEFLATE_BAD_DATA,
++    libdeflate_result_LIBDEFLATE_INSUFFICIENT_SPACE, libdeflate_result_LIBDEFLATE_SUCCESS,
++};
++
++/// Unpacked bytes are not trusted, so growth is bounded (4 GiB per package).
++const MAX_OUT: usize = 4 << 30;
++
++struct Decompressor(*mut libdeflate_decompressor);
++
++impl Drop for Decompressor {
++    fn drop(&mut self) {
++        // SAFETY: allocated by libdeflate_alloc_decompressor and freed once.
++        unsafe { libdeflate_free_decompressor(self.0) }
++    }
++}
++
++pub fn gunzip(data: &[u8]) -> io::Result<Vec<u8>> {
++    // SAFETY: plain allocation; checked for null below.
++    let d = Decompressor(unsafe { libdeflate_alloc_decompressor() });
++    if d.0.is_null() {
++        return Err(io::Error::other("out of memory"));
++    }
++    let hint = if data.len() >= 18 {
++        u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap()) as usize
++    } else {
++        0
++    };
++    let mut out: Vec<u8> = Vec::with_capacity(hint.clamp(4096, 1 << 30));
++    let mut input = data;
++    let mut first = true;
++    loop {
++        if !first {
++            match input.first() {
++                None | Some(0) => return Ok(out),
++                Some(_) => {}
++            }
++        }
++        first = false;
++        loop {
++            let avail = out.capacity() - out.len();
++            let mut in_used = 0usize;
++            let mut out_used = 0usize;
++            // SAFETY: input and the spare capacity of `out` are valid for the
++            // lengths given; libdeflate writes at most `avail` bytes.
++            let rc = unsafe {
++                libdeflate_gzip_decompress_ex(
++                    d.0,
++                    input.as_ptr().cast(),
++                    input.len(),
++                    out.as_mut_ptr().add(out.len()).cast(),
++                    avail,
++                    &mut in_used,
++                    &mut out_used,
++                )
++            };
++            #[allow(non_upper_case_globals)]
++            match rc {
++                libdeflate_result_LIBDEFLATE_SUCCESS => {
++                    // SAFETY: libdeflate initialised `out_used` bytes.
++                    unsafe { out.set_len(out.len() + out_used) };
++                    input = &input[in_used..];
++                    break;
++                }
++                libdeflate_result_LIBDEFLATE_INSUFFICIENT_SPACE => {
++                    let want = (out.capacity() * 2).max(1 << 16);
++                    if want > MAX_OUT {
++                        return Err(io::Error::other("package is too large to unpack"));
++                    }
++                    out.reserve_exact(want - out.len());
++                }
++                libdeflate_result_LIBDEFLATE_BAD_DATA => {
++                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid gzip data"));
++                }
++                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "gzip: truncated input")),
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::io::Write;
++
++    fn gz(data: &[u8]) -> Vec<u8> {
++        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
++        e.write_all(data).unwrap();
++        e.finish().unwrap()
++    }
++
++    #[test]
++    fn members_and_trailers() {
++        assert_eq!(gunzip(&gz(b"hello")).unwrap(), b"hello");
++        let mut two = gz(b"hel");
++        two.extend(gz(b"lo"));
++        assert_eq!(gunzip(&two).unwrap(), b"hello");
++        let mut zeros = gz(b"hello");
++        zeros.extend([0u8; 1024]);
++        assert_eq!(gunzip(&zeros).unwrap(), b"hello");
++        let mut junk = gz(b"hello");
++        junk.extend(b"this is not gzip\n");
++        assert!(gunzip(&junk).is_err());
++        let full = gz(b"hello");
++        assert!(gunzip(&full[..full.len() - 3]).is_err());
++        let big = vec![7u8; 3 << 20];
++        let mut lie = gz(&big);
++        let n = lie.len();
++        lie[n - 4..].copy_from_slice(&10u32.to_le_bytes());
++        assert_eq!(gunzip(&lie).unwrap(), big);
++    }
++}
+diff --git a/src/main.rs b/src/main.rs
+index 54ad127..a8df8b5 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -4,6 +4,7 @@ mod collate;
+ mod config;
+ mod extract;
+ mod fetch;
++mod gunzip;
+ mod graph;
+ mod install;
+ mod integrity;
+diff --git a/src/store.rs b/src/store.rs
+index 3980301..3f1a868 100644
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -163,21 +163,23 @@ impl Store {
+             Some(s) if s != 408 && s != 429 && s < 500 => Failure::Fatal(e.message),
+             _ => Failure::Retry(e.message),
+         })?;
+-        let mut hashing = HashingReader {
+-            inner: io::BufReader::with_capacity(256 * 1024, body),
+-            hasher: Some(integrity.hasher()),
+-            bytes: 0,
+-        };
+-        let files = extract::extract_stream(&mut hashing, &package, self.umask).map_err(io_err)?;
+-        let digest = hashing.hasher.take().expect("hasher").finish();
++        // The whole tarball is read into memory, checked against the
++        // lockfile integrity, and only then unpacked.
++        let mut tgz = Vec::new();
++        io::Read::read_to_end(&mut io::BufReader::with_capacity(256 * 1024, body), &mut tgz).map_err(io_err)?;
++        let mut hasher = integrity.hasher();
++        hasher.update(&tgz);
++        let digest = hasher.finish();
+         DOWNLOAD_US.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+-        BYTES.fetch_add(hashing.bytes, Ordering::Relaxed);
++        BYTES.fetch_add(tgz.len() as u64, Ordering::Relaxed);
+         if !integrity.matches(&digest) {
+             return Err(Failure::Fatal(format!(
+                 "integrity mismatch for {url}: the lockfile expects {}",
+                 integrity.to_sri()
+             )));
+         }
++        let files = extract::extract_buffer(&tgz, &package, self.umask).map_err(io_err)?;
++        drop(tgz);
+         let mut index = Vec::new();
+         for file in &files {
+             let meta = fs::symlink_metadata(package.join(&file.path)).map_err(io_err)?;
+-- 
+2.43.0
+

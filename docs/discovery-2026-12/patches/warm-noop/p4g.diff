@@ -1,0 +1,107 @@
+diff --git a/src/install.rs b/src/install.rs
+index edf5811..c05469f 100644
+--- a/src/install.rs
++++ b/src/install.rs
+@@ -454,10 +454,16 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
+     };
+     let dir = &opts.dir;
+     let manifest = read_manifest(dir)?;
+-    let mut lock = Lockfile::read(&dir.join("package-lock.json"))?;
++    let lock_path = dir.join("package-lock.json");
++    let lock_text = fs::read_to_string(&lock_path).map_err(|e| format!("cannot read {}: {e}", lock_path.display()))?;
++    let mut lock = Lockfile::parse(&lock_text).map_err(|e| format!("{}: {e}", lock_path.display()))?;
+     lock.root().ok_or("lockfile has no root entry (\"\")")?;
+     // npm ci's ideal tree decides validity and the dependency flags.
+-    let ideal = crate::resolve::ci_ideal_flags(dir, &lock, &opts.store)?;
++    let ideal = if mode == Mode::Clean && std::env::var_os("KITE_NO_CI_CACHE").is_none() {
++        crate::resolve::ci_ideal_flags_cached(dir, &lock_text, &lock, &opts.store)?
++    } else {
++        crate::resolve::ci_ideal_flags(dir, &lock, &opts.store)?
++    };
+     // Extraneous lockfile entries are pruned from the ideal tree, so they
+     // are not installed.
+     lock.entries.retain(|e| e.is_root() || ideal.contains_key(&e.path));
+diff --git a/src/resolve/mod.rs b/src/resolve/mod.rs
+index 9f6029b..783a6cd 100644
+--- a/src/resolve/mod.rs
++++ b/src/resolve/mod.rs
+@@ -291,6 +291,57 @@ pub fn run(opts: ResolveOptions) -> Result<(), String> {
+     )
+ }
+ 
++/// `ci_ideal_flags` with a cache in the store: the result is a pure function
++/// of package.json, package-lock.json and the Kite version as long as the
++/// tree was built without registry metadata, which is the only case cached.
++pub fn ci_ideal_flags_cached(
++    dir: &std::path::Path,
++    lock_text: &str,
++    lock: &Lockfile,
++    store: &std::path::Path,
++) -> Result<std::collections::HashMap<String, NodeFlags>, String> {
++    use sha2::{Digest, Sha256};
++    let pkg = fs::read(dir.join("package.json")).unwrap_or_default();
++    let mut h = Sha256::new();
++    h.update(env!("CARGO_PKG_VERSION").as_bytes());
++    h.update([0]);
++    h.update(Sha256::digest(&pkg));
++    // Link targets inside the project are read from disk by the builder.
++    for e in &lock.entries {
++        if !e.is_root() && !e.in_node_modules() && !e.link {
++            h.update(e.path.as_bytes());
++            h.update(Sha256::digest(fs::read(dir.join(&e.path).join("package.json")).unwrap_or_default()));
++        }
++    }
++    h.update(Sha256::digest(lock_text.as_bytes()));
++    let id: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
++    let path = store.join("ci-flags").join(&id[..40]);
++    if let Ok(text) = fs::read_to_string(&path) {
++        let mut out = std::collections::HashMap::new();
++        for line in text.lines() {
++            let Some((loc, bits)) = line.rsplit_once('\t') else { continue };
++            let b: u8 = bits.parse().unwrap_or(0);
++            out.insert(
++                loc.to_string(),
++                NodeFlags { dev: b & 1 != 0, optional: b & 2 != 0, dev_optional: b & 4 != 0, peer: b & 8 != 0 },
++            );
++        }
++        return Ok(out);
++    }
++    let before = registry::REQUESTS.load(std::sync::atomic::Ordering::Relaxed);
++    let flags = ci_ideal_flags(dir, lock, store)?;
++    if registry::REQUESTS.load(std::sync::atomic::Ordering::Relaxed) == before {
++        let mut text = String::new();
++        for (loc, f) in &flags {
++            let b = f.dev as u8 | (f.optional as u8) << 1 | (f.dev_optional as u8) << 2 | (f.peer as u8) << 3;
++            text.push_str(&format!("{loc}\t{b}\n"));
++        }
++        let _ = fs::create_dir_all(path.parent().unwrap());
++        let _ = crate::json::write_atomic(&path, text.as_bytes());
++    }
++    Ok(flags)
++}
++
+ /// Dependency flags of one lockfile location, as npm ci computes them.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub struct NodeFlags {
+diff --git a/src/resolve/registry.rs b/src/resolve/registry.rs
+index 4aa8e88..4b99706 100644
+--- a/src/resolve/registry.rs
++++ b/src/resolve/registry.rs
+@@ -41,6 +41,9 @@ const WORKERS: usize = 24;
+ /// npm's HTTP cache, a copy younger than that is used without a request.
+ const FRESH_SECS: u64 = 300;
+ 
++/// Packuments asked for in this process (fetched or from the cache).
++pub static REQUESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
+ pub fn packument_url(name: &str) -> String {
+     format!("{}{}", fetch::REGISTRY, name.replace('/', "%2f"))
+ }
+@@ -147,6 +150,7 @@ impl Registry {
+     }
+ 
+     fn enqueue(&self, name: &str, front: bool) {
++        REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         if self.shared.done.lock().unwrap().contains_key(name) {
+             return;
+         }
