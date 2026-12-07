@@ -195,6 +195,61 @@ Requests go through the proxy npm would use: `https-proxy`, else `proxy` (`.npmr
 kite also still reads `ALL_PROXY` and `HTTP_PROXY`. Only `http://` and `https://` proxies
 are supported.
 
+## Docker
+
+Install all dependencies in one step, build, then prune with `kite install --omit=dev`. It
+removes the dev-only packages in place and leaves the same `node_modules` as
+`npm ci --omit=dev`, in well under a second. Avoid `kite ci --omit=dev` in a later step: it
+re-creates every production file from the store in the layer below, which costs seconds
+for no smaller image. (`install` keeps stray files inside `node_modules` and does not re-run
+install scripts, as `npm install` would.)
+
+For a small image, use a multi-stage build and copy only what the app needs into the final
+stage:
+
+```dockerfile
+FROM node:22-bookworm-slim AS build
+WORKDIR /app
+COPY package-lock.json ./
+RUN kite fetch                    # downloads only; cached until package-lock.json changes
+COPY package.json ./
+RUN kite ci                       # no network: everything is in the store
+COPY . .
+RUN kite run build
+RUN kite install --omit=dev       # same tree as npm ci --omit=dev
+
+FROM node:22-bookworm-slim
+WORKDIR /app
+COPY --from=build /app/package.json ./
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/dist ./dist
+```
+
+`kite fetch [--omit=dev]` fills the store from `package-lock.json` alone and writes nothing
+in the project, so a change to `package.json` scripts or to the source does not download
+again. It refuses the same lockfiles `kite ci` refuses. To install in the final stage
+instead, mount the builder's store read-only; no store ends up in the image:
+
+```dockerfile
+RUN --mount=type=bind,from=build,source=/root/.cache/kite,target=/root/.cache/kite \
+    kite ci --omit=dev
+```
+
+**How files get from the store into `node_modules`** is set by `KITE_LINK_MODE`:
+
+- `auto` (default): hard links, except where they would not share anything. When the store
+  is on another filesystem (`RUN --mount=type=cache`, a bind mount), files are copied. When
+  the store is on overlayfs, packages that were already in it may be in an earlier image
+  layer, where a hard link makes the kernel copy and sync each file into the new layer, so
+  they are copied too; packages downloaded in the same step are still hard-linked. kite
+  says once per run when it copies for one of these reasons.
+- `hardlink`, `copy` or `clone` (reflinks where the filesystem supports them) force one way.
+  Set `hardlink` in a dev container whose store lives in the same layer as the project, and
+  `copy` to silence the notice on a cache mount.
+
+Copies keep the store file's modification time, so Docker's containerd image store still
+leaves unchanged files out of the new layer.
+
 ## Roadmap
 
 These are not supported yet. When a project needs one, kite says so clearly instead of
