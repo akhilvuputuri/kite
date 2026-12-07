@@ -15,10 +15,11 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.22"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+indexmap = "2"
 libc = "0.2"
 oxc = { version = "0.158.0", default-features = false, features = ["ast_visit", "codegen", "semantic", "transformer"] }
 serde = "1"
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 sha1 = "0.10"
 sha2 = "0.10"
 tar = { version = "0.4", default-features = false }

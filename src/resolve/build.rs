@@ -497,16 +497,11 @@ impl<'r> Builder<'r> {
                 ));
             }
             // Warm the cache for what this package will need next.
-            let mut next: Vec<String> = Vec::new();
+            let mut next: Vec<(String, String)> = Vec::new();
             for field in ["dependencies", "optionalDependencies", "peerDependencies"] {
                 if let Some(d) = m.get(field).and_then(Value::as_object) {
                     for (dep, s) in d {
-                        let real = match npa::parse(dep, s.as_str().unwrap_or("")) {
-                            Ok(Spec::Alias { name, .. }) => name,
-                            Ok(Spec::Directory { .. }) | Err(_) => continue,
-                            Ok(_) => dep.clone(),
-                        };
-                        next.push(real);
+                        next.push((dep.clone(), s.as_str().unwrap_or("").to_string()));
                     }
                 }
             }
@@ -697,19 +692,12 @@ impl<'r> Builder<'r> {
         // Warm the cache only for edges that will be resolved; an in-sync
         // lockfile needs no registry metadata at all.
         let root = self.t.root;
-        let root_names: Vec<String> = self
+        let root_deps: Vec<(String, String)> = self
             .problem_edges(root)
             .iter()
-            .filter_map(|&e| {
-                let name = self.t.edges[e].name.clone();
-                match npa::parse(&name, &self.t.edges[e].spec) {
-                    Ok(Spec::Alias { name, .. }) => Some(name),
-                    Ok(Spec::Directory { .. }) | Err(_) => None,
-                    Ok(_) => Some(name),
-                }
-            })
+            .map(|&e| (self.t.edges[e].name.clone(), self.t.edges[e].spec.clone()))
             .collect();
-        self.reg.prefetch(root_names);
+        self.reg.prefetch(root_deps);
         loop {
             let Some(node) = self.pop() else {
                 if self.resolve_links() {

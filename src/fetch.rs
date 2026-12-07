@@ -13,7 +13,7 @@ use crate::dns::CachingResolver;
 
 pub const REGISTRY: &str = "https://registry.npmjs.org/";
 const MAX_BODY: u64 = 1 << 30;
-const ATTEMPTS: u32 = 3;
+pub const ATTEMPTS: u32 = 3;
 
 static AGENT: OnceLock<Agent> = OnceLock::new();
 static SETUP: OnceLock<Setup> = OnceLock::new();
@@ -109,11 +109,11 @@ pub enum Revalidated {
     Fresh { body: Vec<u8>, etag: Option<String> },
 }
 
-/// GETs `url`, sending `If-None-Match` when an ETag is known, with the same
-/// retries as `get`.
-pub fn get_revalidate(url: &str, accept: &str, etag: Option<&str>) -> Result<Revalidated, HttpError> {
+/// GETs `url`, sending `If-None-Match` when an ETag is known, with up to
+/// `attempts` tries (`ATTEMPTS` gives the same retries as `get`).
+pub fn get_revalidate(url: &str, accept: &str, etag: Option<&str>, attempts: u32) -> Result<Revalidated, HttpError> {
     let mut last = None;
-    for attempt in 0..ATTEMPTS {
+    for attempt in 0..attempts.max(1) {
         if attempt > 0 {
             thread::sleep(Duration::from_millis(500 * 4u64.pow(attempt - 1)));
         }
