@@ -14,6 +14,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::dirfd::Dir;
 use crate::extract::{self, ExtractedFile};
 use crate::fetch;
 use crate::integrity::Integrity;
@@ -75,7 +76,8 @@ impl Store {
         // process's fresh replacement is never discarded by mistake.
         let inode = |d: &Path| fs::metadata(d.join("index")).map(|m| m.ino()).ok();
         let seen = inode(&dir);
-        if dir.exists() {
+        // An index means the folder exists; without one, look.
+        if seen.is_some() || dir.exists() {
             match read_index(&dir.join("index")) {
                 // Only entries that were ever hard-linked can have been
                 // changed through node_modules; clones are copy-on-write.
@@ -299,19 +301,19 @@ struct IndexedFile {
 }
 
 /// Every file is still the one that was unpacked: same type, mode, size
-/// and modification time.
+/// and modification time. Each file is looked up relative to the open
+/// package folder, so the kernel walks only the path inside the package.
 fn verify(package: &Path, files: &[IndexedFile]) -> bool {
-    files
-        .iter()
-        .all(|f| match fs::symlink_metadata(package.join(&f.file.path)) {
-            Ok(m) => {
-                m.is_file()
-                    && m.mode() & 0o7777 == f.file.mode
-                    && m.len() == f.size
-                    && mtime_matches((m.mtime(), m.mtime_nsec()), f.mtime)
-            }
-            Err(_) => false,
-        })
+    if files.is_empty() {
+        return true;
+    }
+    let Ok(dir) = Dir::open(package) else {
+        return false;
+    };
+    files.iter().all(|f| match dir.stat(&f.file.path) {
+        Ok(m) => m.is_file() && m.mode == f.file.mode && m.size == f.size && mtime_matches(m.mtime, f.mtime),
+        Err(_) => false,
+    })
 }
 
 /// Docker image layers may keep modification times only to the second, so a
@@ -394,6 +396,54 @@ mod tests {
             .set_modified(precise)
             .unwrap();
         assert!(!verify(&dir, &[entry(1_700_000_000, 123_456_789)]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_checks_type_mode_size_and_time_of_every_file() {
+        let dir = std::env::temp_dir().join(format!("kite-verify-all-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("lib/deep")).unwrap();
+        let time = UNIX_EPOCH + Duration::new(1_700_000_000, 42);
+        let put = |rel: &str, text: &str, mode: u32| {
+            fs::write(dir.join(rel), text).unwrap();
+            fs::set_permissions(dir.join(rel), fs::Permissions::from_mode(mode)).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(dir.join(rel))
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        put("package.json", "{}", 0o644);
+        put("lib/deep/cli.js", "#!", 0o755);
+        let entry = |path: &str, mode: u32, size: u64| IndexedFile {
+            file: ExtractedFile {
+                path: path.to_string(),
+                mode,
+            },
+            size,
+            mtime: (1_700_000_000, 42),
+        };
+        let good = [entry("package.json", 0o644, 2), entry("lib/deep/cli.js", 0o755, 2)];
+        assert!(verify(&dir, &good));
+        assert!(!verify(
+            &dir,
+            &[entry("package.json", 0o644, 2), entry("lib/deep/cli.js", 0o644, 2)]
+        ));
+        assert!(!verify(&dir, &[entry("lib/deep/cli.js", 0o755, 3)]));
+        assert!(!verify(&dir, &[entry("lib/deep/gone.js", 0o644, 0)]));
+        // A symlink is not followed, even to an identical file.
+        fs::remove_file(dir.join("lib/deep/cli.js")).unwrap();
+        std::os::unix::fs::symlink("../../package.json", dir.join("lib/deep/cli.js")).unwrap();
+        assert!(!verify(&dir, &[entry("lib/deep/cli.js", 0o644, 2)]));
+        // A folder where a file was.
+        fs::remove_file(dir.join("lib/deep/cli.js")).unwrap();
+        fs::create_dir(dir.join("lib/deep/cli.js")).unwrap();
+        assert!(!verify(&dir, &[entry("lib/deep/cli.js", 0o755, 2)]));
+        // A missing package folder fails; an entry with no files has nothing to check.
+        assert!(!verify(&dir.join("missing"), &good));
+        assert!(verify(&dir.join("missing"), &[]));
         let _ = fs::remove_dir_all(&dir);
     }
 }

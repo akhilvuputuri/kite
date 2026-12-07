@@ -60,6 +60,24 @@ impl Dir {
         })
     }
 
+    /// `lstat` of `rel`: a symlink is described, not followed.
+    // The field types differ between platforms (mode_t is 16 bits on macOS).
+    #[allow(clippy::unnecessary_cast)]
+    pub fn stat(&self, rel: &str) -> io::Result<Meta> {
+        with_cstr(rel, |p| {
+            // SAFETY: an all-zero `stat` is a valid value to be overwritten.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: as in `mkdir`, and `st` is a valid out pointer.
+            cvt(unsafe { libc::fstatat(self.fd(), p.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) })?;
+            Ok(Meta {
+                kind: st.st_mode as u32 & libc::S_IFMT as u32,
+                mode: st.st_mode as u32 & 0o7777,
+                size: st.st_size as u64,
+                mtime: (st.st_mtime as i64, st.st_mtime_nsec as i64),
+            })
+        })
+    }
+
     pub fn open_read(&self, rel: &str) -> io::Result<File> {
         self.open_file(rel, libc::O_RDONLY, 0)
     }
@@ -79,6 +97,24 @@ impl Dir {
             // SAFETY: openat returned a new descriptor that nothing else owns.
             Ok(unsafe { File::from_raw_fd(fd) })
         })
+    }
+}
+
+/// What `stat` reports, in the same terms on every platform.
+pub struct Meta {
+    kind: u32,
+    /// Permission bits, with setuid, setgid and sticky.
+    pub mode: u32,
+    pub size: u64,
+    /// Seconds and nanoseconds.
+    pub mtime: (i64, i64),
+}
+
+impl Meta {
+    pub fn is_file(&self) -> bool {
+        #[allow(clippy::unnecessary_cast)]
+        let reg = libc::S_IFREG as u32;
+        self.kind == reg
     }
 }
 
