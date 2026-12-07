@@ -39,6 +39,7 @@ impl Omit {
     }
 }
 
+#[derive(Clone)]
 pub struct CiOptions {
     pub dir: PathBuf,
     pub omit: Omit,
@@ -301,15 +302,29 @@ pub enum Mode {
 }
 
 pub fn ci(opts: &CiOptions) -> Result<(), String> {
+    crate::fastpath::forget(opts);
     let input = Input::validate(&opts.dir, &opts.store)?;
-    reify(opts, Mode::Clean, input, Previous::None)
+    reify(opts, Mode::Clean, input, Previous::None)?;
+    Ok(())
 }
+
+/// The root's install lifecycle, as `npm install` runs it.
+pub const ROOT_INSTALL_SCRIPTS: &[&str] = &[
+    "preinstall",
+    "install",
+    "postinstall",
+    "prepublish",
+    "preprepare",
+    "prepare",
+    "postprepare",
+];
 
 static ASIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Removes nested folders an interrupted install set aside
-/// (`.<name>.kite-nested-*` next to a package).
-fn sweep_aside_leftovers(dir: &Path, local_roots: &[String]) {
+/// (`.<name>.kite-nested-*` next to a package). Returns whether it found any.
+fn sweep_aside_leftovers(dir: &Path, local_roots: &[String]) -> bool {
+    let mut found = false;
     let mut folders: Vec<PathBuf> = vec![dir.join("node_modules")];
     folders.extend(local_roots.iter().map(|r| dir.join(r).join("node_modules")));
     while let Some(folder) = folders.pop() {
@@ -321,6 +336,7 @@ fn sweep_aside_leftovers(dir: &Path, local_roots: &[String]) {
                 continue;
             }
             if name.starts_with('.') && name.contains(".kite-nested-") {
+                found = true;
                 let _ = fs::remove_dir_all(entry.path());
             } else if name.starts_with('@') {
                 folders.push(entry.path());
@@ -328,6 +344,123 @@ fn sweep_aside_leftovers(dir: &Path, local_roots: &[String]) {
                 folders.push(entry.path().join("node_modules"));
             }
         }
+    }
+    found
+}
+
+/// A linked folder's package.json, noting what was read for the no-op check.
+fn read_project_manifest(reads: &crate::fastpath::Reads, dir: &Path) -> Result<Map<String, Value>, String> {
+    let path = dir.join("package.json");
+    let bytes = reads
+        .read(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("cannot read {}: stream did not contain valid UTF-8", path.display()))?;
+    parse_manifest(&path, &text)
+}
+
+/// The links rebuild.js runs on an install, with their package.json read:
+/// for `npm install` this includes the unchanged links from the project
+/// root, so they run on every install, including a no-op.
+pub struct LinkRebuild<'a> {
+    dir: &'a Path,
+    reads: &'a crate::fastpath::Reads,
+    links: Vec<crate::fastpath::RebuiltLink>,
+    nodes: Vec<scripts::ScriptNode>,
+}
+
+impl<'a> LinkRebuild<'a> {
+    /// `links` in rebuild.js order; `indexes` are what failures report.
+    /// `extra` gives, per link, the environment its scripts get from the
+    /// target's node and whether npm creates the link in this run (no
+    /// lockfile entry before); a link without one gets neither, as on a
+    /// repeated install of the same lockfile.
+    pub fn prepare(
+        dir: &'a Path,
+        links: &[crate::fastpath::RebuiltLink],
+        indexes: &[usize],
+        extra: &[(Vec<(String, String)>, bool)],
+        reads: &'a crate::fastpath::Reads,
+    ) -> Result<LinkRebuild<'a>, String> {
+        let mut nodes = Vec::new();
+        for (n, (l, &index)) in links.iter().zip(indexes).enumerate() {
+            let cwd = dir.join(&l.target);
+            let package = read_project_manifest(reads, &cwd)?;
+            let (extra_env, new_link) = extra.get(n).cloned().unwrap_or_default();
+            // npm's implicit node-gyp build reaches a link loaded from
+            // package-lock.json only through the target's own `scripts`; a
+            // link npm creates itself (no lockfile, or a new link) shares them.
+            let implicit_gyp = new_link || package.contains_key("scripts");
+            nodes.push(scripts::ScriptNode {
+                index,
+                location: l.location.clone(),
+                cwd,
+                package,
+                extra_env,
+                optional: l.optional,
+                implicit_gyp,
+            });
+        }
+        Ok(LinkRebuild {
+            dir,
+            reads,
+            links: links.to_vec(),
+            nodes,
+        })
+    }
+
+    fn events(ignore_scripts: bool) -> &'static [&'static str] {
+        // rebuild.js runs `prepare` for links even with --ignore-scripts.
+        if ignore_scripts {
+            &["prepare"]
+        } else {
+            &["preinstall", "prepare", "install", "postinstall"]
+        }
+    }
+
+    fn bins(&self, link: &crate::fastpath::RebuiltLink) -> Vec<(String, String)> {
+        match read_project_manifest(self.reads, &self.dir.join(&link.target)) {
+            Ok(pkg) => bins::normalize(pkg.get("name").and_then(Value::as_str), pkg.get("bin")),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Whether `run` would do nothing: no script to run, and every bin
+    /// already linked.
+    pub fn idle(&self, ignore_scripts: bool) -> bool {
+        let events = Self::events(ignore_scripts);
+        let no_scripts = self.nodes.iter().all(|n| events.iter().all(|e| n.script(e).is_none()));
+        let linker = BinLinker::new(self.dir, current_umask());
+        no_scripts && self.links.iter().all(|l| linker.is_linked(&l.location, &self.bins(l)))
+    }
+
+    /// Runs the scripts and links the bins, as rebuild.js does for links.
+    /// Returns the optional links whose script failed, and whether any
+    /// script ran.
+    pub fn run(
+        self,
+        linker: &mut BinLinker,
+        ctx: &scripts::Context,
+        ignore_scripts: bool,
+    ) -> Result<(Vec<usize>, bool), String> {
+        let ran = |event: &str| self.nodes.iter().any(|n| n.script(event).is_some());
+        let any_ran = Self::events(ignore_scripts).iter().any(|e| ran(e));
+        let mut failed = Vec::new();
+        if !ignore_scripts {
+            failed.extend(scripts::run_phase(&self.nodes, "preinstall", ctx)?);
+        }
+        failed.extend(scripts::run_phase(&self.nodes, "prepare", ctx)?);
+        for l in &self.links {
+            // Read again: `prepare` may have built what the bins point at.
+            linker
+                .link(&l.location, &self.bins(l))
+                .map_err(|err| format!("linking bins of {}: {err}", l.location))?;
+        }
+        if !ignore_scripts {
+            failed.extend(scripts::run_phase(&self.nodes, "install", ctx)?);
+            failed.extend(scripts::run_phase(&self.nodes, "postinstall", ctx)?);
+        }
+        Ok((failed, any_ran))
     }
 }
 
@@ -617,7 +750,14 @@ pub fn fetch(dir: &Path, store_root: &Path, omit: &Omit, quiet: bool) -> Result<
     Ok(())
 }
 
-pub fn reify(opts: &CiOptions, mode: Mode, input: Input, previous: Previous) -> Result<(), String> {
+/// Installs `input`. For `npm install` that found nothing to do, returns
+/// what it observed for the no-op check.
+pub fn reify(
+    opts: &CiOptions,
+    mode: Mode,
+    input: Input,
+    previous: Previous,
+) -> Result<Option<crate::fastpath::Observed>, String> {
     let started = Instant::now();
     // Configuration errors must surface before node_modules is touched.
     let network_concurrency = network_concurrency()?;
@@ -645,10 +785,12 @@ pub fn reify(opts: &CiOptions, mode: Mode, input: Input, previous: Previous) -> 
     let mut plan = plan(&lock, &opts.omit, &platform)?;
     let store = Store::new(opts.store.clone(), umask);
     let policy = crate::link_policy::Policy::decide(link_mode, &opts.store, &dir.join("node_modules"), opts.quiet);
+    // Linked folders' package.json files this run reads, for the no-op check.
+    let reads = crate::fastpath::Reads::default();
 
     let bins_of = |e: &Entry| -> Vec<(String, String)> {
         if e.link {
-            match link_target(&lock, e).and_then(|t| read_manifest(&dir.join(&t.path)).ok()) {
+            match link_target(&lock, e).and_then(|t| read_project_manifest(&reads, &dir.join(&t.path)).ok()) {
                 Some(pkg) => bins::normalize(pkg.get("name").and_then(Value::as_str), pkg.get("bin")),
                 None => Vec::new(),
             }
@@ -672,6 +814,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, input: Input, previous: Previous) -> 
     let in_lockfile: HashSet<&str> = lock.entries.iter().map(|e| e.path.as_str()).collect();
     // The hidden lockfile's text, when it described node_modules at the start.
     let mut hidden_before: Option<String> = None;
+    let mut swept = false;
     let changed: HashSet<usize> = match mode {
         Mode::Clean => plan.install.iter().copied().collect(),
         Mode::Incremental { .. } => {
@@ -681,7 +824,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, input: Input, previous: Previous) -> 
                 .filter(|e| !e.is_root() && !e.in_node_modules() && !e.link)
                 .map(|e| e.path.clone())
                 .collect();
-            sweep_aside_leftovers(dir, &local_roots);
+            swept = sweep_aside_leftovers(dir, &local_roots);
             let previous = match previous {
                 Previous::None => None,
                 Previous::Same => Some(&lock),
@@ -752,7 +895,9 @@ pub fn reify(opts: &CiOptions, mode: Mode, input: Input, previous: Previous) -> 
 
     // reify's sparse tree creates every package folder before omitted and
     // skipped ones are trashed, so their parent folders (such as an empty
-    // scope) remain.
+    // scope) remain. Creating one again changes node_modules.
+    let mut made_dirs = false;
+    let mut skipped_parents: Vec<String> = Vec::new();
     let mut skipped_set: HashSet<&str> = HashSet::new();
     for &i in &plan.skipped {
         skipped_set.insert(lock.entries[i].path.as_str());
@@ -775,7 +920,9 @@ pub fn reify(opts: &CiOptions, mode: Mode, input: Input, previous: Previous) -> 
             continue;
         }
         if let Some(parent) = Path::new(&e.path).parent() {
+            skipped_parents.push(parent.to_string_lossy().into_owned());
             let parent = dir.join(parent);
+            made_dirs |= !parent.is_dir();
             link::mkdirp(&parent, umask).map_err(|err| format!("{}: {err}", parent.display()))?;
         }
     }
@@ -1030,49 +1177,38 @@ pub fn reify(opts: &CiOptions, mode: Mode, input: Input, previous: Previous) -> 
         failed.extend(scripts::run_phase(&dep_nodes, "postinstall", &ctx)?);
     }
 
-    let mut link_nodes = Vec::new();
-    for &i in &links {
-        let e = &lock.entries[i];
-        let target = link_target(&lock, e).expect("checked above");
-        let cwd = dir.join(&target.path);
-        let package = read_manifest(&cwd)?;
-        // npm's implicit node-gyp build reaches a link loaded from
-        // package-lock.json only through the target's own `scripts`; a link
-        // npm creates itself (no lockfile, or a new link) shares them.
-        let new_link = match mode {
-            Mode::Clean => false,
-            Mode::Incremental { .. } => match previous {
-                Previous::None => true,
-                Previous::Same => false,
-                Previous::Old(p) => p.entries.iter().all(|x| x.path != e.path),
-            },
-        };
-        let implicit_gyp = new_link || package.contains_key("scripts");
-        link_nodes.push(scripts::ScriptNode {
-            index: i,
-            location: e.path.clone(),
-            cwd,
-            package,
-            extra_env: node_env(target),
-            optional: e.optional,
-            implicit_gyp,
-        });
-    }
-    if !opts.ignore_scripts {
-        failed.extend(scripts::run_phase(&link_nodes, "preinstall", &ctx)?);
-    }
-    // rebuild.js runs `prepare` for links even with --ignore-scripts.
-    failed.extend(scripts::run_phase(&link_nodes, "prepare", &ctx)?);
-    for &i in &links {
-        let e = &lock.entries[i];
-        linker
-            .link(&e.path, &bins_of(e))
-            .map_err(|err| format!("linking bins of {}: {err}", e.path))?;
-    }
-    if !opts.ignore_scripts {
-        failed.extend(scripts::run_phase(&link_nodes, "install", &ctx)?);
-        failed.extend(scripts::run_phase(&link_nodes, "postinstall", &ctx)?);
-    }
+    let rebuilt: Vec<crate::fastpath::RebuiltLink> = links
+        .iter()
+        .map(|&i| {
+            let e = &lock.entries[i];
+            crate::fastpath::RebuiltLink {
+                location: e.path.clone(),
+                target: link_target(&lock, e).expect("checked above").path.clone(),
+                optional: e.optional,
+            }
+        })
+        .collect();
+    let link_extra: Vec<(Vec<(String, String)>, bool)> = links
+        .iter()
+        .map(|&i| {
+            let e = &lock.entries[i];
+            let new_link = match mode {
+                Mode::Clean => false,
+                Mode::Incremental { .. } => match previous {
+                    Previous::None => true,
+                    Previous::Same => false,
+                    Previous::Old(p) => p.entries.iter().all(|x| x.path != e.path),
+                },
+            };
+            (node_env(link_target(&lock, e).expect("checked above")), new_link)
+        })
+        .collect();
+    let (link_failed, link_scripts_ran) = LinkRebuild::prepare(dir, &rebuilt, &links, &link_extra, &reads)?.run(
+        &mut linker,
+        &ctx,
+        opts.ignore_scripts,
+    )?;
+    failed.extend(link_failed);
 
     mark("bins+scripts");
     // A failed optional package is removed with everything only it needed.
@@ -1098,14 +1234,45 @@ pub fn reify(opts: &CiOptions, mode: Mode, input: Input, previous: Previous) -> 
     // npm rewrites the hidden lockfile at the end of every reify, which makes
     // it newer than every folder again. Keeping the old file instead is the
     // same only if it was trusted at the start (so it is already newer than
-    // every folder), nothing in node_modules was touched since, and its
-    // bytes are what would be written.
-    let untouched = changed.is_empty() && gone.is_empty() && !any_failed;
-    let hidden_text = hidden_lockfile_text(dir, &lock, &plan, &manifest.style)?;
-    if !keep_hidden_lockfile(hidden_before.as_deref(), untouched, &hidden_text) {
+    // every folder), nothing in node_modules was touched since (no package
+    // placed or removed, no folder or bin link made, no link script run,
+    // which may write anywhere), and its bytes are what would be written.
+    let untouched = changed.is_empty()
+        && gone.is_empty()
+        && !any_failed
+        && !swept
+        && !made_dirs
+        && !link_scripts_ran
+        && !linker.made_links();
+    let hidden_text = hidden_lockfile_text(dir, &lock, &plan, &manifest.style, &reads)?;
+    let kept = keep_hidden_lockfile(hidden_before.as_deref(), untouched, &hidden_text);
+    if !kept {
         write_hidden_lockfile(dir, &hidden_text)
             .map_err(|e| format!("writing node_modules/.package-lock.json: {e}"))?;
     }
+    // A run that trusted the hidden lockfile and found nothing to do: what
+    // it checked is what the next plain install can check instead.
+    let observed = if kept && matches!(mode, Mode::Incremental { .. }) {
+        // diff.js: each of these missing makes its package change.
+        let mut bin_links = Vec::new();
+        for &i in &plan.install {
+            let e = &lock.entries[i];
+            if let (false, Some(nm)) = (e.link, bins::node_modules_of(&e.path)) {
+                bin_links.extend(bins_of(e).into_iter().map(|(name, _)| format!("{nm}/.bin/{name}")));
+            }
+        }
+        Some(crate::fastpath::Observed {
+            hidden_digest: crate::fastpath::digest(hidden_text.as_bytes()),
+            listed: plan.present.iter().map(|&i| lock.entries[i].path.clone()).collect(),
+            bins: bin_links,
+            dirs: skipped_parents,
+            links: rebuilt,
+            installed: plan.install.len(),
+            reads,
+        })
+    } else {
+        None
+    };
 
     mark("hidden-lock");
     let any_change = !changed.is_empty() || diff_removed > 0;
@@ -1120,20 +1287,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, input: Input, previous: Previous) -> 
             )?;
         }
         if root_lifecycle {
-            scripts::run_root(
-                dir,
-                &manifest.map,
-                &[
-                    "preinstall",
-                    "install",
-                    "postinstall",
-                    "prepublish",
-                    "preprepare",
-                    "prepare",
-                    "postprepare",
-                ],
-                &ctx,
-            )?;
+            scripts::run_root(dir, &manifest.map, ROOT_INSTALL_SCRIPTS, &ctx)?;
         }
     }
 
@@ -1147,7 +1301,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, input: Input, previous: Previous) -> 
             started.elapsed().as_secs_f64()
         );
     }
-    Ok(())
+    Ok(observed)
 }
 
 /// Removes everything in `dir` except the child named `keep`.
@@ -1221,7 +1375,13 @@ fn write_hidden_lockfile(dir: &Path, text: &str) -> io::Result<()> {
 /// top-level keys and a metaFromNode entry for every node in the tree
 /// except the root, sorted by json-stringify-nice and formatted like the
 /// root package.json.
-fn hidden_lockfile_text(dir: &Path, lock: &Lockfile, plan: &Plan, style: &json::Style) -> Result<String, String> {
+fn hidden_lockfile_text(
+    dir: &Path,
+    lock: &Lockfile,
+    plan: &Plan,
+    style: &json::Style,
+    reads: &crate::fastpath::Reads,
+) -> Result<String, String> {
     let mut packages = Map::new();
     for (i, e) in lock.entries.iter().enumerate() {
         if !plan.present.contains(&i) {
@@ -1236,7 +1396,7 @@ fn hidden_lockfile_text(dir: &Path, lock: &Lockfile, plan: &Plan, style: &json::
             m
         } else if !e.in_node_modules() {
             // A link target: arborist reads its package.json from disk.
-            let pkg = read_manifest(&dir.join(&e.path))?;
+            let pkg = read_project_manifest(reads, &dir.join(&e.path))?;
             let mut pkg = pkg;
             normalize_bin(&mut pkg, e.path.rsplit('/').next().unwrap_or(&e.path));
             let scripts = pkg.get("scripts").and_then(Value::as_object);
@@ -1501,10 +1661,39 @@ pub mod test_project {
         root: PathBuf,
     }
 
+    /// Writes a store entry for `name@1.0.0` holding `files`, as a download
+    /// would leave it, and returns its integrity.
+    fn store_entry(store: &Path, name: &str, files: &[(&str, &str, u32)]) -> String {
+        use base64::Engine;
+        use sha2::Digest;
+        let digest = sha2::Sha512::digest(format!("{name}@1.0.0").as_bytes());
+        let sri = format!("sha512-{}", base64::engine::general_purpose::STANDARD.encode(digest));
+        let key = crate::integrity::Integrity::parse(&sri).unwrap().store_key();
+        let umask = super::current_umask();
+        let entry = store.join("v2").join(format!("u{umask:03o}")).join(key);
+        fs::create_dir_all(entry.join("package")).unwrap();
+        let mut index = String::new();
+        for (file, text, mode) in files {
+            let path = entry.join("package").join(file);
+            fs::write(&path, text).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode & !umask)).unwrap();
+            let m = fs::metadata(&path).unwrap();
+            index.push_str(&format!(
+                "{:o} {} {}.{} {file}\n",
+                m.mode() & 0o7777,
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec()
+            ));
+        }
+        fs::write(entry.join("index"), index).unwrap();
+        sri
+    }
+
     impl Project {
+        /// Dependencies: `a` (a `file:` link with a bin), `b` (with a bin) and
+        /// the dev dependency `@s/d`.
         pub fn new(tag: &str) -> Project {
-            use base64::Engine;
-            use sha2::Digest;
             static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let root = std::env::temp_dir().join(format!("kite-{tag}-{}-{n}", std::process::id()));
@@ -1514,41 +1703,32 @@ pub mod test_project {
             fs::create_dir_all(dir.join("a")).unwrap();
             fs::write(
                 dir.join("package.json"),
-                "{\n  \"name\": \"t\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"a\": \"file:a\",\n    \"b\": \"^1.0.0\"\n  }\n}\n",
+                "{\n  \"name\": \"t\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"a\": \"file:a\",\n    \"b\": \"^1.0.0\"\n  },\n  \"devDependencies\": {\n    \"@s/d\": \"^1.0.0\"\n  }\n}\n",
             )
             .unwrap();
-            fs::write(dir.join("a/package.json"), "{\"name\":\"a\",\"version\":\"1.0.0\"}\n").unwrap();
-
-            let sri = format!(
-                "sha512-{}",
-                base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(b"b@1.0.0"))
+            fs::write(
+                dir.join("a/package.json"),
+                "{\"name\":\"a\",\"version\":\"1.0.0\",\"bin\":{\"a-cli\":\"cli.js\"}}\n",
+            )
+            .unwrap();
+            fs::write(dir.join("a/cli.js"), "#!/usr/bin/env node\n").unwrap();
+            let b = store_entry(
+                &store,
+                "b",
+                &[
+                    (
+                        "package.json",
+                        "{\"name\":\"b\",\"version\":\"1.0.0\",\"bin\":\"cli.js\"}\n",
+                        0o666,
+                    ),
+                    ("cli.js", "#!/usr/bin/env node\n", 0o777),
+                ],
             );
-            let key = crate::integrity::Integrity::parse(&sri).unwrap().store_key();
-            let umask = super::current_umask();
-            let entry = store.join("v2").join(format!("u{umask:03o}")).join(key);
-            fs::create_dir_all(entry.join("package")).unwrap();
-            let mut index = String::new();
-            for (name, text, mode) in [
-                (
-                    "package.json",
-                    "{\"name\":\"b\",\"version\":\"1.0.0\",\"bin\":\"cli.js\"}\n",
-                    0o666,
-                ),
-                ("cli.js", "#!/usr/bin/env node\n", 0o777),
-            ] {
-                let path = entry.join("package").join(name);
-                fs::write(&path, text).unwrap();
-                fs::set_permissions(&path, fs::Permissions::from_mode(mode & !umask)).unwrap();
-                let m = fs::metadata(&path).unwrap();
-                index.push_str(&format!(
-                    "{:o} {} {}.{} {name}\n",
-                    m.mode() & 0o7777,
-                    m.len(),
-                    m.mtime(),
-                    m.mtime_nsec()
-                ));
-            }
-            fs::write(entry.join("index"), index).unwrap();
+            let d = store_entry(
+                &store,
+                "@s/d",
+                &[("package.json", "{\"name\":\"@s/d\",\"version\":\"1.0.0\"}\n", 0o666)],
+            );
             fs::write(
                 dir.join("package-lock.json"),
                 format!(
@@ -1558,13 +1738,24 @@ pub mod test_project {
   "lockfileVersion": 3,
   "requires": true,
   "packages": {{
-    "": {{ "name": "t", "version": "1.0.0", "dependencies": {{ "a": "file:a", "b": "^1.0.0" }} }},
-    "a": {{ "version": "1.0.0" }},
+    "": {{
+      "name": "t",
+      "version": "1.0.0",
+      "dependencies": {{ "a": "file:a", "b": "^1.0.0" }},
+      "devDependencies": {{ "@s/d": "^1.0.0" }}
+    }},
+    "a": {{ "version": "1.0.0", "bin": {{ "a-cli": "cli.js" }} }},
+    "node_modules/@s/d": {{
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/@s/d/-/d-1.0.0.tgz",
+      "integrity": "{d}",
+      "dev": true
+    }},
     "node_modules/a": {{ "resolved": "a", "link": true }},
     "node_modules/b": {{
       "version": "1.0.0",
       "resolved": "https://registry.npmjs.org/b/-/b-1.0.0.tgz",
-      "integrity": "{sri}",
+      "integrity": "{b}",
       "bin": {{ "b": "cli.js" }}
     }}
   }}
@@ -1602,6 +1793,7 @@ pub mod test_project {
                 update: None,
                 lockfile_only: false,
                 before: None,
+                settings: String::new(),
             })
             .unwrap();
         }

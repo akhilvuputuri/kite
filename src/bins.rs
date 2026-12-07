@@ -111,6 +111,7 @@ pub struct BinLinker<'a> {
     root: &'a Path,
     umask: u32,
     seen: HashSet<PathBuf>,
+    made: bool,
 }
 
 impl<'a> BinLinker<'a> {
@@ -119,7 +120,35 @@ impl<'a> BinLinker<'a> {
             root,
             umask,
             seen: HashSet::new(),
+            made: false,
         }
+    }
+
+    /// Whether any link was created (or replaced) so far.
+    pub fn made_links(&self) -> bool {
+        self.made
+    }
+
+    /// Whether `link` would leave everything as it is: every bin whose
+    /// target exists already has its link.
+    pub fn is_linked(&self, location: &str, bins: &[(String, String)]) -> bool {
+        let Some(nm) = node_modules_of(location) else {
+            return true;
+        };
+        let bin_dir = self.root.join(nm).join(".bin");
+        let pkg_path = self.root.join(location);
+        let mut seen = HashSet::new();
+        bins.iter().all(|(name, target)| {
+            let to = bin_dir.join(name);
+            if self.seen.contains(&to) || !seen.insert(to.clone()) {
+                return true;
+            }
+            let abs_from = pkg_path.join(target);
+            if fs::symlink_metadata(&abs_from).is_err() {
+                return true;
+            }
+            fs::read_link(&to).is_ok_and(|have| have == relative(&bin_dir, &abs_from))
+        })
     }
 
     /// Links the bins of the package installed at `location` (relative to
@@ -154,6 +183,7 @@ impl<'a> BinLinker<'a> {
                 }
                 Err(_) => link::mkdirp(&bin_dir, self.umask)?,
             }
+            self.made = true;
             std::os::unix::fs::symlink(&from, &to)?;
             fix_bin(&abs_from, self.umask)?;
         }

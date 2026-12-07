@@ -34,17 +34,25 @@ pub struct ResolveOptions {
     pub update: Option<Vec<String>>,
     pub lockfile_only: bool,
     pub before: Option<String>,
+    /// Every configuration value in effect, for the no-op check's key.
+    pub settings: String,
 }
+
+static NODE: std::sync::OnceLock<Option<Version>> = std::sync::OnceLock::new();
 
 /// The version of `node` on PATH, asked once per run and only when an
 /// engines check needs it.
 pub fn node_version() -> Option<Version> {
-    static NODE: std::sync::OnceLock<Option<Version>> = std::sync::OnceLock::new();
     NODE.get_or_init(|| {
         let out = std::process::Command::new("node").arg("--version").output().ok()?;
         Version::parse(String::from_utf8_lossy(&out.stdout).trim())
     })
     .clone()
+}
+
+/// Whether anything in this run depended on the node version.
+pub fn node_version_asked() -> bool {
+    NODE.get().is_some()
 }
 
 /// Normalises `--before` to the registry's `time` format so the strings
@@ -93,15 +101,18 @@ pub fn hidden_lockfile_load(project: &std::path::Path, hidden: &std::path::Path)
     let text = fs::read_to_string(hidden).ok()?;
     let data = Lockfile::parse(&text).ok()?;
     let listed: std::collections::HashSet<String> = data.entries.iter().map(|e| e.path.clone()).collect();
-    fresh_walk(project, lock_time, &listed).then_some((data, text))
+    fresh_walk(project, lock_time, &listed, false).then_some((data, text))
 }
 
 /// The walk behind `hidden_lockfile_current`, against the locations a
-/// hidden lockfile written at `lock_time` lists.
+/// hidden lockfile written at `lock_time` lists. With `no_leftovers`, a
+/// nested folder an interrupted install set aside (which reify sweeps up
+/// before it looks) also fails it.
 pub fn fresh_walk(
     project: &std::path::Path,
     lock_time: std::time::SystemTime,
     listed: &std::collections::HashSet<String>,
+    no_leftovers: bool,
 ) -> bool {
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
@@ -114,15 +125,15 @@ pub fn fresh_walk(
             .map(|r| r.to_string_lossy().into_owned())
             .unwrap_or_default()
     };
-    fn walk(
-        dir: &Path,
-        root: &Path,
+    struct Walk<'a> {
+        root: &'a Path,
         lock_time: std::time::SystemTime,
-        listed: &HashSet<String>,
-        seen: &mut HashSet<String>,
-        rel: &dyn Fn(&Path) -> String,
-        depth: usize,
-    ) -> bool {
+        listed: &'a HashSet<String>,
+        no_leftovers: bool,
+        rel: &'a dyn Fn(&Path) -> String,
+    }
+    fn walk(w: &Walk, dir: &Path, seen: &mut HashSet<String>, depth: usize) -> bool {
+        let (root, lock_time, listed, rel) = (w.root, w.lock_time, w.listed, w.rel);
         if depth > 64 {
             return false;
         }
@@ -154,16 +165,18 @@ pub fn fresh_walk(
             let Ok(ft) = entry.file_type() else { continue };
             let child = parent.join(&name);
             if ft.is_dir() && !name.starts_with('.') {
-                if !walk(&child, root, lock_time, listed, seen, rel, depth + 1) {
+                if !walk(w, &child, seen, depth + 1) {
                     return false;
                 }
+            } else if ft.is_dir() && w.no_leftovers && name.contains(".kite-nested-") {
+                return false;
             } else if ft.is_symlink() {
                 seen.insert(rel(&child));
                 if let Ok(target) = fs::canonicalize(&child)
                     && target.is_dir()
                     && target.starts_with(root)
                     && !seen.contains(&rel(&target))
-                    && !walk(&target, root, lock_time, listed, seen, rel, depth + 1)
+                    && !walk(w, &target, seen, depth + 1)
                 {
                     return false;
                 }
@@ -171,17 +184,37 @@ pub fn fresh_walk(
         }
         true
     }
+    let w = Walk {
+        root: &root,
+        lock_time,
+        listed,
+        no_leftovers,
+        rel: &rel,
+    };
     let mut seen = HashSet::new();
-    if !walk(&root.join("node_modules"), &root, lock_time, listed, &mut seen, &rel, 0) {
+    if !walk(&w, &root.join("node_modules"), &mut seen, 0) {
         return false;
     }
     listed.iter().all(|loc| seen.contains(loc))
 }
 
 pub fn run(opts: ResolveOptions) -> Result<(), String> {
+    let started = std::time::Instant::now();
     // Fail on configuration errors before package.json or the lockfile change.
     install::network_concurrency()?;
     crate::link_policy::from_env()?;
+    // npm install with no package arguments.
+    let plain = opts.add.is_empty() && opts.rm.is_empty() && opts.update.is_none();
+    let can_record = plain && !opts.lockfile_only && opts.before.is_none();
+    if can_record && crate::fastpath::try_noop(&opts.ci, &opts.settings, started)? {
+        return Ok(());
+    }
+    crate::fastpath::forget(&opts.ci);
+    let node_at_start = if can_record {
+        crate::fastpath::node_identity()
+    } else {
+        None
+    };
     let dir = opts.ci.dir.clone();
     let project = dir.to_string_lossy().trim_end_matches('/').to_string();
     let pkg_path = dir.join("package.json");
@@ -260,8 +293,6 @@ pub fn run(opts: ResolveOptions) -> Result<(), String> {
         update_all,
         update_names: opts.update.clone().unwrap_or_default(),
     };
-    // npm install with no package arguments.
-    let plain = opts.add.is_empty() && opts.rm.is_empty() && opts.update.is_none();
     let saves_package_json = !opts.add.is_empty() || !opts.rm.is_empty();
     // Reify needs package.json as written, not normalised; unless it is
     // saved below, that is the text already read.
@@ -290,8 +321,8 @@ pub fn run(opts: ResolveOptions) -> Result<(), String> {
     if changed {
         crate::json::write_atomic(&lock_path, text.as_bytes()).map_err(|e| format!("{}: {e}", lock_path.display()))?;
     }
+    let count = b.t.inventory().len().saturating_sub(1);
     if !opts.ci.quiet {
-        let count = b.t.inventory().len().saturating_sub(1);
         eprintln!(
             "kite: {} package-lock.json ({count} entries)",
             if changed { "wrote" } else { "kept" }
@@ -320,9 +351,28 @@ pub fn run(opts: ResolveOptions) -> Result<(), String> {
         // neither parsed nor built a second time.
         Some(lock) if plain && lock_from_file && !changed => {
             let ideal = ideal_flags_of(&b, &lock)?;
+            let reads = std::mem::take(&mut b.reads);
             drop(b);
             let input = install::Input { manifest, lock, ideal };
-            return install::reify(&opts.ci, mode, input, install::Previous::Same);
+            let observed = install::reify(&opts.ci, mode, input, install::Previous::Same)?;
+            // Recorded only if the same inputs make the resolver do the same
+            // again: nothing came from the registry.
+            if let Some(seen) = observed
+                && can_record
+                && !reg.consulted()
+            {
+                seen.reads.merge(reads);
+                let run = crate::fastpath::Run {
+                    opts: &opts.ci,
+                    settings: &opts.settings,
+                    package_json: pkg_text.as_bytes(),
+                    package_lock: text.as_bytes(),
+                    entries: count,
+                    node_at_start,
+                };
+                crate::fastpath::record(&run, seen);
+            }
+            return Ok(());
         }
         other => other,
     };
@@ -336,7 +386,8 @@ pub fn run(opts: ResolveOptions) -> Result<(), String> {
         ideal,
     };
     let previous = lock.as_ref().map_or(install::Previous::None, install::Previous::Old);
-    install::reify(&opts.ci, mode, input, previous)
+    install::reify(&opts.ci, mode, input, previous)?;
+    Ok(())
 }
 
 /// Dependency flags of one lockfile location, as npm ci computes them.
