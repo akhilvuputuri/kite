@@ -1,0 +1,1 @@
+{ "compilerOptions": { "target": "es2022", "module": "node16", "isolatedModules": true, "rootDir": "src", "outDir": "dist" }, "include": ["src"] }

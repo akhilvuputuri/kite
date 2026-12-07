@@ -1,0 +1,1 @@
+{ "compilerOptions": { "target": "es2022", "module": "esnext", "moduleResolution": "bundler", "isolatedModules": true, "strict": true, "baseUrl": ".", "outDir": "dist" }, "files": ["src/index.ts"] }

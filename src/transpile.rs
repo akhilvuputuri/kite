@@ -46,9 +46,10 @@ pub struct Options {
     pub verbatim_module_syntax: bool,
     /// `target` is `ESNext`, so `tsc` leaves `using` and `accessor` as they are.
     pub esnext: bool,
-    /// `alwaysStrict`, which `strict` turns on: a file that is not a module starts with
-    /// `"use strict"`.
-    pub always_strict: bool,
+    /// `alwaysStrict` as the project's TypeScript reads it: whether a file that is not a
+    /// module starts with `"use strict"`. `None` when no TypeScript is installed and the
+    /// versions disagree, which refuses such a file.
+    pub always_strict: Option<bool>,
     /// Every file is a module whatever it contains: `moduleDetection` is `force`, or it
     /// is `auto` and the file is an ES module by its package and extension.
     pub force_module: bool,
@@ -733,7 +734,16 @@ pub fn transpile(path: &Path, source: &str, options: Options) -> Result<Output, 
         // A module with nothing left to import or export stays a module.
         code.push_str("export {};\n");
     }
-    if !is_module && options.always_strict && !strict_already {
+    let script = !is_module && !strict_already;
+    if script && options.always_strict.is_none() {
+        return Err(format!(
+            "{shown}: this file is a script (no import or export), which TypeScript 5 starts without \
+             \"use strict\" unless alwaysStrict or strict is set, and 6 and 7 start with it. No typescript is \
+             installed for this project, so kite build cannot tell which applies; set \"alwaysStrict\": true, \
+             or install typescript in the project"
+        ));
+    }
+    if script && options.always_strict == Some(true) {
         // A script is put in strict mode, after a hashbang line if there is one.
         let at = if hashbang {
             code.find('\n').map_or(code.len(), |i| i + 1)
@@ -770,7 +780,7 @@ mod tests {
     const VERBATIM: Options = Options {
         verbatim_module_syntax: true,
         esnext: false,
-        always_strict: true,
+        always_strict: Some(true),
         force_module: false,
         remove_comments: false,
         source_maps: SourceMaps::None,
@@ -857,7 +867,7 @@ mod tests {
             1
         );
         let sloppy = Options {
-            always_strict: false,
+            always_strict: Some(false),
             ..VERBATIM
         };
         assert_eq!(
@@ -1154,7 +1164,7 @@ mod tests {
             script,
             Options {
                 source_maps: SourceMaps::File,
-                always_strict: false,
+                always_strict: Some(false),
                 ..LOOSE
             },
         )

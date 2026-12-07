@@ -1,0 +1,1 @@
+{ "compilerOptions": { "target": "es2026", "module": "esnext", "isolatedModules": true, "strict": true, "rootDir": "src", "outDir": "dist" }, "include": ["src"] }

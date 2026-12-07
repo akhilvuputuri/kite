@@ -1,0 +1,1 @@
+{ "compilerOptions": { "isolatedModules": true, "outDir": "dist" }, "include": ["src"] }
