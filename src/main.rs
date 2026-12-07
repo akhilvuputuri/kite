@@ -13,11 +13,13 @@ mod lockfile;
 mod lockmeta;
 mod platform;
 mod pool;
+mod proxy;
 mod resolve;
 mod run;
 mod scripts;
 mod semver;
 mod store;
+mod tls;
 mod transpile;
 mod tsconfig;
 
@@ -169,7 +171,7 @@ fn real_main() -> Result<u8, String> {
                 }
             }
             cli.production = production;
-            let cfg = config::Config::load(&dir, &cli)?;
+            let cfg = load_config(&dir, &cli, g.quiet)?;
             install::ci(&install::CiOptions {
                 dir,
                 omit: install::Omit {
@@ -235,7 +237,7 @@ fn real_main() -> Result<u8, String> {
                     cli.omit.push(name.into());
                 }
             }
-            let cfg = config::Config::load(&dir, &cli)?;
+            let cfg = load_config(&dir, &cli, g.quiet)?;
             let save_exact = save_exact || cfg.save_exact;
             resolve::run(resolve::ResolveOptions {
                 ci: install::CiOptions {
@@ -379,6 +381,13 @@ fn real_main() -> Result<u8, String> {
         }
         other => Err(format!("unknown command {other:?}\n\n{USAGE}")),
     }
+}
+
+/// Loads npm's configuration and sets up registry connections from it.
+fn load_config(dir: &std::path::Path, cli: &config::Cli, quiet: bool) -> Result<config::Config, String> {
+    let cfg = config::Config::load(dir, cli)?;
+    fetch::configure(&cfg.net, quiet)?;
+    Ok(cfg)
 }
 
 fn project_dir(g: &Global) -> Result<PathBuf, String> {

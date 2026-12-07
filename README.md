@@ -179,6 +179,22 @@ Global options: `--prefix DIR` (or `-C DIR`), `--store DIR` (default `$KITE_STOR
 user cache directory), `--jobs N` (CPU work), `--quiet`. `KITE_NETWORK_CONCURRENCY` sets how many
 downloads run at once (default 64). `install` also takes `--before DATE`.
 
+### Behind a proxy or private CA
+
+kite trusts the same certificate authorities npm does on Node: the built-in Mozilla roots
+plus the certificates in `NODE_EXTRA_CA_CERTS`, or only those in `cafile` when it is set
+(`.npmrc` or `npm_config_cafile`). Like npm, it skips a `cafile` that does not exist or is
+empty; one it cannot read or that holds no certificate is an error. kite also adds the
+certificates in `SSL_CERT_FILE`, which most OpenSSL- and Rust-based tools read and which CI
+images often point at a company CA. Node only reads it with `--use-openssl-ca`, but it can
+only add trust, never remove it. A file in either variable that cannot be used is skipped
+with a warning, as Node does.
+
+Requests go through the proxy npm would use: `https-proxy`, else `proxy` (`.npmrc` or
+`npm_config_*`), else `HTTPS_PROXY`, except for hosts matched by `noproxy` or `NO_PROXY`.
+kite also still reads `ALL_PROXY` and `HTTP_PROXY`. Only `http://` and `https://` proxies
+are supported.
+
 ## Roadmap
 
 These are not supported yet. When a project needs one, kite says so clearly instead of

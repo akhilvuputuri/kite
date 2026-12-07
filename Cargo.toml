@@ -23,6 +23,9 @@ sha1 = "0.10"
 sha2 = "0.10"
 tar = { version = "0.4", default-features = false }
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+# The same Mozilla roots ureq builds in, as certificates, so extra CAs can be
+# trusted next to them (ureq takes either its built-in roots or a list).
+webpki-root-certs = "1.0.11"
 
 [profile.release]
 codegen-units = 1
