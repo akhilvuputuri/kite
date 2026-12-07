@@ -11,12 +11,12 @@ use std::path::Path;
 use base64::Engine as _;
 use oxc::allocator::{Allocator, TakeIn, Vec as ArenaVec};
 use oxc::ast::ast::{
-    AccessorProperty, BindingIdentifier, Decorator, ExportAllDeclaration, ExportDefaultDeclarationKind,
+    AccessorProperty, BindingIdentifier, Declaration, Decorator, ExportAllDeclaration, ExportDefaultDeclarationKind,
     ExportFromDeclaration, ExportSpecifier, Expression, IdentifierReference, ImportDeclaration,
     ImportDeclarationSpecifier, ImportExpression, ImportMeta, ImportOrExportKind, ImportPhase, ModuleExportName,
     Program, RegExpLiteral, Statement, TSEnumDeclaration, TSExportAssignment, TSExternalModuleDeclaration,
-    TSGlobalDeclaration, TSImportEqualsDeclaration, TSImportType, TSNamespaceDeclaration, VariableDeclaration,
-    VariableDeclarationKind,
+    TSGlobalDeclaration, TSImportEqualsDeclaration, TSImportType, TSNamespaceDeclaration, TSNamespaceDeclarationBody,
+    VariableDeclaration, VariableDeclarationKind,
 };
 use oxc::ast::builder::AstBuilder;
 use oxc::ast_visit::{Visit, walk};
@@ -156,10 +156,11 @@ impl<'a> Visit<'a> for Scan {
     }
 
     fn visit_ts_namespace_declaration(&mut self, it: &TSNamespaceDeclaration<'a>) {
-        if !it.declare && self.ambient == 0 {
-            self.refuse(it.span, "a namespace");
+        if !it.declare && self.ambient == 0 && !only_types(it) {
+            self.refuse(it.span, "a namespace that holds values");
             return;
         }
+        // Declared, or erased by tsc: either way nothing in it is emitted.
         self.ambient += 1;
         walk::walk_ts_namespace_declaration(self, it);
         self.ambient -= 1;
@@ -247,6 +248,30 @@ impl<'a> Visit<'a> for Scan {
     fn visit_ts_import_type(&mut self, it: &TSImportType<'a>) {
         self.names(it.span, it.source.value.as_str(), false);
         walk::walk_ts_import_type(self, it);
+    }
+}
+
+/// What tsc calls a non-instantiated namespace (`getModuleInstanceState`), which it
+/// erases: one holding only interfaces, type aliases and namespaces like itself. Anything
+/// else makes tsc emit the namespace object, which kite build does not: a `const enum`
+/// (kept under `isolatedModules`), a `declare`d value, an `export { x }`, even a lone `;`.
+fn only_types(namespace: &TSNamespaceDeclaration) -> bool {
+    let declaration = |declaration: &Declaration| match declaration {
+        Declaration::TSInterfaceDeclaration(_) | Declaration::TSTypeAliasDeclaration(_) => true,
+        Declaration::TSNamespaceDeclaration(inner) => only_types(inner),
+        _ => false,
+    };
+    match &namespace.body {
+        TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => only_types(inner),
+        TSNamespaceDeclarationBody::TSModuleBlock(block) => {
+            block.directives.is_empty()
+                && block.body.iter().all(|statement| match statement {
+                    Statement::TSInterfaceDeclaration(_) | Statement::TSTypeAliasDeclaration(_) => true,
+                    Statement::TSNamespaceDeclaration(inner) => only_types(inner),
+                    Statement::ExportDeclaration(export) => declaration(&export.declaration),
+                    _ => false,
+                })
+        }
     }
 }
 
@@ -825,6 +850,15 @@ mod tests {
         for (source, what) in [
             ("export const a = 1;\nenum E { A }\n", "an enum"),
             ("namespace N { export const a = 1; }\n", "a namespace"),
+            ("namespace N { export type T = 1; const enum E { A } }\n", "a namespace"),
+            ("namespace N { ; }\n", "a namespace"),
+            ("namespace N { \"use strict\"; }\n", "a namespace"),
+            ("namespace N { declare const a: number; }\n", "a namespace"),
+            ("namespace N { type T = 1; export type { T as U }; }\n", "a namespace"),
+            (
+                "namespace N.M { export namespace O { export function f() {} } }\n",
+                "a namespace",
+            ),
             (
                 "function d(_: unknown) {}\n@d class C {}\nexport { C };\n",
                 "a decorator",
@@ -968,6 +1002,19 @@ mod tests {
             let error = compile(source, VERBATIM).unwrap_err();
             assert!(error.contains("cannot print as tsc does"), "{source}: {error}");
         }
+    }
+
+    #[test]
+    fn namespaces_of_types_only_are_erased() {
+        let source = "import { A } from \"./a.js\";\nexport namespace N { export type T = A; export interface I {} \
+            namespace Deep.Er { type U = 1; } }\nnamespace Empty {}\nexport type X = N.T;\n";
+        assert_eq!(compile(source, LOOSE).unwrap().code, "export {};\n");
+        assert_eq!(js(source), "import { A } from \"./a.js\";\n");
+        // A script stays a script.
+        assert_eq!(
+            js("namespace Only { export interface I {} }\nlet s: Only.I = {};\n"),
+            "\"use strict\";\nlet s = {};\n"
+        );
     }
 
     #[test]

@@ -1,0 +1,5 @@
+{
+  // Namespaces holding only types: tsc erases them, with what follows for imports and markers.
+  "compilerOptions": { "target": "ES2022", "module": "ESNext", "isolatedModules": true, "strict": true, "rootDir": "src", "outDir": "dist" },
+  "include": ["src"]
+}
