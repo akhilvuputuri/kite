@@ -24,7 +24,7 @@ use oxc::codegen::{Codegen, CodegenOptions, CommentOptions, IndentChar};
 use oxc::parser::Parser;
 use oxc::semantic::{Scoping, SemanticBuilder, SymbolFlags};
 use oxc::span::{GetSpan, SourceType, Span};
-use oxc::transformer::{TransformOptions, Transformer};
+use oxc::transformer::{JsxOptions, TransformOptions, Transformer};
 use serde_json::{Map, Value};
 
 /// Where a file's source map goes.
@@ -619,6 +619,9 @@ pub fn transpile(path: &Path, source: &str, options: Options) -> Result<Output, 
     // Nothing is lowered: only targets where tsc lowers nothing either are accepted.
     let mut transform = TransformOptions::from_target("esnext")?;
     transform.typescript.only_remove_type_imports = options.verbatim_module_syntax;
+    // No JSX transform either: tsc writes no `displayName` into `createReactClass({...})`
+    // calls, which oxc's React display-name pass does even in a file without JSX.
+    transform.jsx = JsxOptions::disable();
     let transformed = Transformer::new(&allocator, path, &transform).build_with_scoping(scoping, &mut program);
     if let Some(error) = transformed.diagnostics.first() {
         return Err(format!("{shown}: {error}"));
@@ -965,6 +968,13 @@ mod tests {
             let error = compile(source, VERBATIM).unwrap_err();
             assert!(error.contains("cannot print as tsc does"), "{source}: {error}");
         }
+    }
+
+    #[test]
+    fn create_react_class_calls_are_left_alone() {
+        let source = "declare function createReactClass(spec: object): unknown;\n\
+            export const Widget = createReactClass({ render() { return null; } });\n";
+        assert!(!js(source).contains("displayName"), "{}", js(source));
     }
 
     #[test]

@@ -1,0 +1,5 @@
+{
+  // Files with no JSX that call createReactClass: tsc adds no displayName to them.
+  "compilerOptions": { "target": "ES2022", "module": "ESNext", "isolatedModules": true, "strict": true, "rootDir": "src", "outDir": "dist" },
+  "include": ["src"]
+}
