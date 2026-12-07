@@ -2,10 +2,15 @@
 //! `node_modules` tree that the resolver builds and mutates.
 //!
 //! Edge targets (`edge.to`) and `edgesIn` are derived data. Arborist keeps
-//! them current with targeted reloads; here every mutation marks the
-//! affected trees dirty and the next read recomputes them for that tree.
+//! them current with targeted reloads; here every structural mutation bumps
+//! a generation counter. `edge_to` and `edge_valid` re-resolve just the
+//! queried edge when its target is from an older generation, and `refresh`
+//! (which `edges_in` calls) recomputes every edge and every `edgesIn`. Code
+//! that reads `edges[e].to` or `nodes[n].edges_in` directly must call
+//! `refresh` first, as it always had to.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
@@ -45,6 +50,8 @@ pub struct Edge {
     pub to: Option<Id>,
     pub peer_conflicted: bool,
     pub detached: bool,
+    /// The tree generation `to` was computed at (0: never).
+    generation: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -59,6 +66,9 @@ pub struct Node {
     pub fs_parent: Option<Id>,
     /// Insertion-ordered children keyed by lowercased name.
     pub children: Vec<(String, Id)>,
+    /// For each key in `children`, its first child: what a scan of
+    /// `children` finds, without scanning.
+    child_index: HashMap<String, Id>,
     pub fs_children: Vec<Id>,
     pub is_link: bool,
     pub target: Option<Id>,
@@ -80,12 +90,24 @@ pub struct Tree {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     pub root: Id,
-    dirty: HashSet<Id>,
+    /// Edge targets or `edgesIn` may be out of date.
     all_dirty: bool,
+    /// Bumped by every structural change.
+    generation: u64,
 }
 
 fn key(name: &str) -> String {
     name.to_lowercase()
+}
+
+/// `key(name)`, without allocating for names that are already lowercase
+/// ASCII (every name the registry accepts today).
+fn key_cow(name: &str) -> Cow<'_, str> {
+    if name.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(key(name))
+    }
 }
 
 pub fn join(base: &str, rel: &str) -> String {
@@ -126,8 +148,8 @@ impl Tree {
             nodes: Vec::new(),
             edges: Vec::new(),
             root: 0,
-            dirty: HashSet::new(),
             all_dirty: true,
+            generation: 1,
         };
         let name = root_path.rsplit('/').next().unwrap_or("").to_string();
         let root = tree.add_node(NewNode {
@@ -164,7 +186,7 @@ impl Tree {
             ..Default::default()
         });
         self.load_deps(id, n.load_dev);
-        self.all_dirty = true;
+        self.changed();
         id
     }
 
@@ -195,7 +217,7 @@ impl Tree {
             extraneous: true,
             ..Default::default()
         });
-        self.all_dirty = true;
+        self.changed();
         id
     }
 
@@ -247,16 +269,16 @@ impl Tree {
                 self.add_edge(id, EdgeType::Dev, &name, &spec);
             }
         }
-        self.all_dirty = true;
+        self.changed();
     }
 
     fn add_edge(&mut self, from: Id, ty: EdgeType, name: &str, spec: &str) {
-        let k = key(name);
+        let k = key_cow(name);
         let existing: Vec<EdgeId> = self.nodes[from]
             .edges_out
             .iter()
             .copied()
-            .filter(|&e| key(&self.edges[e].name) == k)
+            .filter(|&e| key_cow(&self.edges[e].name) == k)
             .collect();
         for e in existing {
             self.edges[e].detached = true;
@@ -271,6 +293,7 @@ impl Tree {
             to: None,
             peer_conflicted: false,
             detached: false,
+            generation: 0,
         });
         self.nodes[from].edges_out.push(id);
     }
@@ -278,12 +301,7 @@ impl Tree {
     // ----- structure ----------------------------------------------------
 
     pub fn child(&self, parent: Id, name: &str) -> Option<Id> {
-        let k = key(name);
-        self.nodes[parent]
-            .children
-            .iter()
-            .find(|(c, _)| *c == k)
-            .map(|(_, id)| *id)
+        self.nodes[parent].child_index.get(key_cow(name).as_ref()).copied()
     }
 
     pub fn children(&self, id: Id) -> Vec<Id> {
@@ -409,23 +427,40 @@ impl Tree {
         {
             self.detach(old);
         }
-        self.nodes[parent].children.push((key(&name), id));
+        let k = key(&name);
+        self.nodes[parent].child_index.entry(k.clone()).or_insert(id);
+        self.nodes[parent].children.push((k, id));
         self.nodes[id].parent = Some(parent);
         let new_path = join(&join(&self.nodes[parent].path.clone(), "node_modules"), &name);
         self.change_path(id, &new_path);
-        self.all_dirty = true;
+        self.changed();
     }
 
     pub fn set_fs_parent(&mut self, id: Id, fs_parent: Id) {
         self.unlink_from_parents(id);
         self.nodes[fs_parent].fs_children.push(id);
         self.nodes[id].fs_parent = Some(fs_parent);
-        self.all_dirty = true;
+        self.changed();
     }
 
     fn unlink_from_parents(&mut self, id: Id) {
         if let Some(p) = self.nodes[id].parent.take() {
-            self.nodes[p].children.retain(|(_, c)| *c != id);
+            let node = &mut self.nodes[p];
+            let mut removed: Vec<String> = Vec::new();
+            node.children.retain(|(k, c)| {
+                if *c == id {
+                    removed.push(k.clone());
+                }
+                *c != id
+            });
+            for k in removed {
+                if node.child_index.get(&k) == Some(&id) {
+                    match node.children.iter().find(|(c, _)| *c == k) {
+                        Some((_, first)) => node.child_index.insert(k, *first),
+                        None => node.child_index.remove(&k),
+                    };
+                }
+            }
         }
         if let Some(p) = self.nodes[id].fs_parent.take() {
             self.nodes[p].fs_children.retain(|c| *c != id);
@@ -455,7 +490,7 @@ impl Tree {
     pub fn detach(&mut self, id: Id) {
         self.unlink_from_parents(id);
         // A link's target leaves with it when the link was its only way in.
-        self.all_dirty = true;
+        self.changed();
     }
 
     /// Node.replace: `new` takes `old`'s place and children.
@@ -485,41 +520,66 @@ impl Tree {
             }
             (None, None) => {}
         }
-        self.all_dirty = true;
+        self.changed();
     }
 
     // ----- edges ----------------------------------------------------------
 
     pub fn mark_dirty(&mut self) {
+        self.changed();
+    }
+
+    fn changed(&mut self) {
         self.all_dirty = true;
+        self.generation += 1;
     }
 
     /// Recomputes every live edge's target and every node's edgesIn.
     pub fn refresh(&mut self) {
-        if !self.all_dirty && self.dirty.is_empty() {
+        if !self.all_dirty {
             return;
         }
         for n in &mut self.nodes {
             n.edges_in.clear();
         }
         for e in 0..self.edges.len() {
-            if self.edges[e].detached {
+            let edge = &self.edges[e];
+            if edge.detached {
                 continue;
             }
-            let from = self.edges[e].from;
-            let to = self.resolve(from, &self.edges[e].name.clone());
+            let to = self.resolve(edge.from, &edge.name);
             self.edges[e].to = to;
+            self.edges[e].generation = self.generation;
             if let Some(t) = to {
                 self.nodes[t].edges_in.push(e);
             }
         }
-        self.dirty.clear();
         self.all_dirty = false;
     }
 
+    /// The edge's target as `refresh` would compute it, resolving only this
+    /// edge. Resolution answers the same for the same tree, so this equals
+    /// a full refresh followed by a read, which is what it replaces: that
+    /// recomputed every edge on almost every query and was most of the
+    /// resolver's time on large trees.
+    ///
+    /// A detached edge keeps its last target, as `refresh` leaves it. Edges
+    /// are detached only when a node's dependencies are reloaded: either
+    /// edges created in the same reload and never resolved, or the root's
+    /// edges while the tree is clean, so that value is the same as before.
+    fn lazy_to(&mut self, e: EdgeId) -> Option<Id> {
+        let edge = &self.edges[e];
+        if !self.all_dirty || edge.detached || edge.generation == self.generation {
+            return edge.to;
+        }
+        let to = self.resolve(edge.from, &edge.name);
+        self.edges[e].to = to;
+        self.edges[e].generation = self.generation;
+        to
+    }
+
     pub fn edge_to(&mut self, e: EdgeId) -> Option<Id> {
-        self.refresh();
-        self.edges[e].to
+        self.lazy_to(e)
     }
 
     pub fn edges_out(&self, id: Id) -> Vec<EdgeId> {
@@ -527,12 +587,12 @@ impl Tree {
     }
 
     pub fn edge_out(&self, id: Id, name: &str) -> Option<EdgeId> {
-        let k = key(name);
+        let k = key_cow(name);
         self.nodes[id]
             .edges_out
             .iter()
             .copied()
-            .find(|&e| key(&self.edges[e].name) == k)
+            .find(|&e| key_cow(&self.edges[e].name) == k)
     }
 
     pub fn edges_in(&mut self, id: Id) -> Vec<EdgeId> {
@@ -542,12 +602,12 @@ impl Tree {
 
     /// Edge.error === null
     pub fn edge_valid(&mut self, e: EdgeId) -> bool {
-        self.refresh();
-        let edge = self.edges[e].clone();
-        let Some(to) = edge.to else {
-            return edge.ty.optional();
+        let to = self.lazy_to(e);
+        let (ty, from) = (self.edges[e].ty, self.edges[e].from);
+        let Some(to) = to else {
+            return ty.optional();
         };
-        if edge.ty.peer() && self.nodes[to].parent == Some(edge.from) && !self.is_top(edge.from) {
+        if ty.peer() && self.nodes[to].parent == Some(from) && !self.is_top(from) {
             return false;
         }
         self.satisfied_by(e, to)
@@ -790,5 +850,122 @@ impl Tree {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small deterministic generator (xorshift64*).
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            (self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33) as usize % n
+        }
+    }
+
+    const NAMES: [&str; 6] = ["a", "b", "C", "c", "@s/d", "e"];
+
+    fn package(rng: &mut Rng, name: &str) -> Map<String, Value> {
+        let mut deps = Map::new();
+        for _ in 0..rng.below(4) {
+            deps.insert(NAMES[rng.below(NAMES.len())].into(), "*".into());
+        }
+        let mut m = Map::new();
+        m.insert("name".into(), name.into());
+        m.insert("version".into(), "1.0.0".into());
+        m.insert(
+            ["dependencies", "peerDependencies", "optionalDependencies"][rng.below(3)].into(),
+            Value::Object(deps),
+        );
+        m
+    }
+
+    /// What `child` answered before the index: the first match in order.
+    fn child_by_scan(t: &Tree, parent: Id, name: &str) -> Option<Id> {
+        let k = key(name);
+        t.nodes[parent]
+            .children
+            .iter()
+            .find(|(c, _)| *c == k)
+            .map(|(_, id)| *id)
+    }
+
+    /// Random mutations interleaved with queries: every lazily resolved
+    /// target equals what a full refresh computes for the same tree, and the
+    /// child index always answers like a scan.
+    #[test]
+    fn lazy_edge_targets_and_child_index_match_a_full_refresh() {
+        for seed in 1..=200u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let mut t = Tree::new("/p", package(&mut rng, "p"));
+            for step in 0..60 {
+                let n = t.nodes.len();
+                match rng.below(6) {
+                    0 | 1 => {
+                        let name = NAMES[rng.below(NAMES.len())];
+                        let id = t.add_node(NewNode {
+                            name: name.into(),
+                            path: format!("/x/{step}"),
+                            package: package(&mut rng, name),
+                            resolved: None,
+                            integrity: None,
+                            load_dev: false,
+                            errors: Vec::new(),
+                        });
+                        t.set_parent(id, rng.below(n));
+                    }
+                    2 => {
+                        let (a, b) = (rng.below(n), rng.below(n));
+                        if a != t.root && !t.is_descendant_of(b, a) {
+                            t.set_parent(a, b);
+                        }
+                    }
+                    3 => {
+                        let a = rng.below(n);
+                        if a != t.root {
+                            t.detach(a);
+                        }
+                    }
+                    4 => {
+                        let (new, old) = (rng.below(n), rng.below(n));
+                        let related = t.is_descendant_of(new, old) || t.is_descendant_of(old, new);
+                        if new != t.root && old != t.root && !related {
+                            t.replace(new, old);
+                        }
+                    }
+                    _ => {
+                        let a = rng.below(n);
+                        t.load_deps(a, a == t.root);
+                    }
+                }
+                // Query some edges lazily, then refresh and compare.
+                let mut seen = Vec::new();
+                for _ in 0..rng.below(8) {
+                    let e = rng.below(t.edges.len().max(1));
+                    if e < t.edges.len() && !t.edges[e].detached {
+                        let valid = t.edge_valid(e);
+                        seen.push((e, t.edge_to(e), valid));
+                    }
+                }
+                for p in 0..t.nodes.len() {
+                    for name in NAMES {
+                        assert_eq!(t.child(p, name), child_by_scan(&t, p, name), "seed {seed} step {step}");
+                    }
+                }
+                if rng.below(3) == 0 {
+                    t.refresh();
+                    for (e, to, valid) in seen {
+                        assert_eq!(t.edges[e].to, to, "seed {seed} step {step} edge {e}");
+                        assert_eq!(t.edge_valid_ro(e), valid, "seed {seed} step {step} edge {e}");
+                    }
+                }
+            }
+        }
     }
 }
