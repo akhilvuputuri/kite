@@ -84,7 +84,7 @@ impl Store {
                 Some(files) if !dir.join("linked").exists() || verify(&dir.join("package"), &files) => {
                     return Ok(StoredPackage {
                         dir: dir.join("package"),
-                        files: files.into_iter().map(|f| f.file).collect(),
+                        files,
                         downloaded: false,
                     });
                 }
@@ -107,7 +107,7 @@ impl Store {
                         // Replaced by another process meanwhile, and good.
                         return Ok(StoredPackage {
                             dir: dir.join("package"),
-                            files: files.into_iter().map(|f| f.file).collect(),
+                            files,
                             downloaded: false,
                         });
                     }
@@ -141,25 +141,22 @@ impl Store {
     fn download(&self, integrity: &Integrity, url: &str) -> Result<(PathBuf, Vec<ExtractedFile>), Failure> {
         let io_err = |e: io::Error| Failure::Retry(format!("{url}: {e}"));
         let final_dir = self.entry_dir(integrity);
-        let tmp_root = self.root.join("tmp");
-        fs::create_dir_all(&tmp_root).map_err(io_err)?;
-        fs::create_dir_all(self.entries_dir()).map_err(io_err)?;
-        let tmp = tmp_root.join(format!(
+        let tmp = self.root.join("tmp").join(format!(
             "{}.{}.{}",
             integrity.store_key(),
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        let _ = fs::remove_dir_all(&tmp);
+        new_dir(&tmp).map_err(io_err)?;
         let cleanup = TmpDir(tmp.clone());
-        fs::create_dir(&tmp).map_err(io_err)?;
         let package = tmp.join("package");
         fs::create_dir(&package).map_err(io_err)?;
-        fs::set_permissions(
-            &package,
-            std::os::unix::fs::PermissionsExt::from_mode(extract::dir_mode(self.umask)),
-        )
-        .map_err(io_err)?;
+        // mkdir gave it 0o777 less the process umask, which is the store's
+        // umask unless they differ.
+        let mode = extract::dir_mode(self.umask);
+        if mode != 0o777 & !crate::install::current_umask() {
+            fs::set_permissions(&package, std::os::unix::fs::PermissionsExt::from_mode(mode)).map_err(io_err)?;
+        }
         let t0 = std::time::Instant::now();
         let body = fetch::open(url).map_err(|e| match e.status {
             Some(s) if s != 408 && s != 429 && s < 500 => Failure::Fatal(e.message),
@@ -180,22 +177,25 @@ impl Store {
                 integrity.to_sri()
             )));
         }
+        // Sizes and times come from each file as it was written; nothing
+        // writes in the private folder after that.
         let mut index = Vec::new();
         for file in &files {
-            let meta = fs::symlink_metadata(package.join(&file.path)).map_err(io_err)?;
             writeln!(
                 index,
                 "{:o} {} {}.{} {}",
-                file.mode,
-                meta.len(),
-                meta.mtime(),
-                meta.mtime_nsec(),
-                file.path
+                file.mode, file.size, file.mtime.0, file.mtime.1, file.path
             )
             .map_err(io_err)?;
         }
         fs::write(tmp.join("index"), index).map_err(io_err)?;
-        match fs::rename(&tmp, &final_dir) {
+        let mut renamed = fs::rename(&tmp, &final_dir);
+        if matches!(&renamed, Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            // The first entry stored under this umask.
+            fs::create_dir_all(self.entries_dir()).map_err(io_err)?;
+            renamed = fs::rename(&tmp, &final_dir);
+        }
+        match renamed {
             Ok(()) => {}
             // Another process stored the same content first: use its entry
             // only if it verifies.
@@ -268,6 +268,23 @@ enum Failure {
     Fatal(String),
 }
 
+/// Creates the folder `path`, whose name is unique to this process: the
+/// parent exists after the first package, and only a leftover from an
+/// earlier process with the same pid needs removing first.
+fn new_dir(path: &Path) -> io::Result<()> {
+    match fs::create_dir(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(path.parent().unwrap_or(path))?;
+            fs::create_dir(path)
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            fs::remove_dir_all(path)?;
+            fs::create_dir(path)
+        }
+        other => other,
+    }
+}
+
 /// Removes a temporary folder when dropped (after a rename it is gone).
 struct TmpDir(PathBuf);
 
@@ -294,24 +311,18 @@ impl<R: io::Read> io::Read for HashingReader<R> {
     }
 }
 
-struct IndexedFile {
-    file: ExtractedFile,
-    size: u64,
-    mtime: (i64, i64),
-}
-
 /// Every file is still the one that was unpacked: same type, mode, size
 /// and modification time. Each file is looked up relative to the open
 /// package folder, so the kernel walks only the path inside the package.
-fn verify(package: &Path, files: &[IndexedFile]) -> bool {
+fn verify(package: &Path, files: &[ExtractedFile]) -> bool {
     if files.is_empty() {
         return true;
     }
     let Ok(dir) = Dir::open(package) else {
         return false;
     };
-    files.iter().all(|f| match dir.stat(&f.file.path) {
-        Ok(m) => m.is_file() && m.mode == f.file.mode && m.size == f.size && mtime_matches(m.mtime, f.mtime),
+    files.iter().all(|f| match dir.stat(&f.path) {
+        Ok(m) => m.is_file() && m.mode == f.mode && m.size == f.size && mtime_matches(m.mtime, f.mtime),
         Err(_) => false,
     })
 }
@@ -323,7 +334,7 @@ fn mtime_matches(disk: (i64, i64), indexed: (i64, i64)) -> bool {
     disk == indexed || (disk.1 == 0 && disk.0 == indexed.0)
 }
 
-fn read_index(path: &Path) -> Option<Vec<IndexedFile>> {
+fn read_index(path: &Path) -> Option<Vec<ExtractedFile>> {
     let text = fs::read_to_string(path).ok()?;
     let mut files = Vec::new();
     for line in text.lines() {
@@ -332,11 +343,9 @@ fn read_index(path: &Path) -> Option<Vec<IndexedFile>> {
         let size: u64 = parts.next()?.parse().ok()?;
         let (secs, nanos) = parts.next()?.split_once('.')?;
         let path = parts.next()?;
-        files.push(IndexedFile {
-            file: ExtractedFile {
-                path: path.to_string(),
-                mode,
-            },
+        files.push(ExtractedFile {
+            path: path.to_string(),
+            mode,
             size,
             mtime: (secs.parse().ok()?, nanos.parse().ok()?),
         });
@@ -358,11 +367,9 @@ mod tests {
         let file = dir.join("a.js");
         fs::write(&file, "x").unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
-        let entry = |secs: i64, nanos: i64| IndexedFile {
-            file: ExtractedFile {
-                path: "a.js".to_string(),
-                mode: 0o644,
-            },
+        let entry = |secs: i64, nanos: i64| ExtractedFile {
+            path: "a.js".to_string(),
+            mode: 0o644,
             size: 1,
             mtime: (secs, nanos),
         };
@@ -417,11 +424,9 @@ mod tests {
         };
         put("package.json", "{}", 0o644);
         put("lib/deep/cli.js", "#!", 0o755);
-        let entry = |path: &str, mode: u32, size: u64| IndexedFile {
-            file: ExtractedFile {
-                path: path.to_string(),
-                mode,
-            },
+        let entry = |path: &str, mode: u32, size: u64| ExtractedFile {
+            path: path.to_string(),
+            mode,
             size,
             mtime: (1_700_000_000, 42),
         };

@@ -195,14 +195,18 @@ fn create_dirs<'a>(to: &Dir, rel: &'a str, mode: u32, made: &mut HashSet<&'a str
 }
 
 /// Creates `dir` and missing parents with npm's directory mode.
+/// The folder is made first and its parents only if that fails, so an
+/// existing parent costs no lookup.
 pub fn mkdirp(dir: &Path, umask: u32) -> io::Result<()> {
-    if dir.is_dir() {
-        return Ok(());
+    match create_dir(dir, dir_mode(umask)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent() {
+                mkdirp(parent, umask)?;
+            }
+            create_dir(dir, dir_mode(umask))
+        }
+        other => other,
     }
-    if let Some(parent) = dir.parent() {
-        mkdirp(parent, umask)?;
-    }
-    create_dir(dir, dir_mode(umask))
 }
 
 /// Gives `path` its own inode so changing it cannot change the store.
@@ -260,17 +264,18 @@ mod tests {
             file.set_times(fs::FileTimes::new().set_modified(old)).unwrap();
             fs::set_permissions(src.join(f), fs::Permissions::from_mode(mode)).unwrap();
         }
-        let files = vec![
-            ExtractedFile {
-                path: "package.json".into(),
-                mode: 0o644,
-            },
-            ExtractedFile {
-                path: "lib/cli.js".into(),
-                mode: 0o755,
-            },
-        ];
+        let files = vec![file("package.json", 0o644), file("lib/cli.js", 0o755)];
         (root, files)
+    }
+
+    /// Linking reads only the path and mode of a store file.
+    fn file(path: &str, mode: u32) -> ExtractedFile {
+        ExtractedFile {
+            path: path.into(),
+            mode,
+            size: 0,
+            mtime: (0, 0),
+        }
     }
 
     fn meta(p: &Path) -> (u64, u32, i64, u64) {
@@ -353,10 +358,7 @@ mod tests {
             fs::create_dir_all(src.join("lib/deep/er")).unwrap();
             fs::write(src.join("lib/deep/er/x.js"), "x").unwrap();
             fs::set_permissions(src.join("lib/deep/er/x.js"), fs::Permissions::from_mode(0o644)).unwrap();
-            files.push(ExtractedFile {
-                path: "lib/deep/er/x.js".into(),
-                mode: 0o644,
-            });
+            files.push(file("lib/deep/er/x.js", 0o644));
             let nm = root.join("app/node_modules");
             fs::create_dir_all(&nm).unwrap();
             fs::set_permissions(&nm, fs::Permissions::from_mode(0o2755)).unwrap();

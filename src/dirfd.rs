@@ -88,6 +88,12 @@ impl Dir {
         self.open_file(rel, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, mode)
     }
 
+    /// Opens `rel` for writing from the start, creating it with `mode` if
+    /// it is missing; an existing file keeps its mode.
+    pub fn create_or_truncate(&self, rel: &str, mode: u32) -> io::Result<File> {
+        self.open_file(rel, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, mode)
+    }
+
     fn open_file(&self, rel: &str, flags: libc::c_int, mode: u32) -> io::Result<File> {
         with_cstr(rel, |p| {
             // SAFETY: as in `mkdir`; the mode is passed as the variadic
@@ -110,11 +116,15 @@ pub struct Meta {
     pub mtime: (i64, i64),
 }
 
+// The constants' type differs between platforms (mode_t is 16 bits on macOS).
+#[allow(clippy::unnecessary_cast)]
 impl Meta {
     pub fn is_file(&self) -> bool {
-        #[allow(clippy::unnecessary_cast)]
-        let reg = libc::S_IFREG as u32;
-        self.kind == reg
+        self.kind == libc::S_IFREG as u32
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.kind == libc::S_IFDIR as u32
     }
 }
 
