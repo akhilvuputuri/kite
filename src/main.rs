@@ -13,6 +13,7 @@ mod link;
 mod link_policy;
 mod lockfile;
 mod lockmeta;
+mod npmenv;
 mod platform;
 mod pool;
 mod proxy;
@@ -208,6 +209,8 @@ fn real_main() -> Result<u8, String> {
             }
             cli.production = production;
             let cfg = load_config(&dir, &cli, g.quiet)?;
+            let flags = [("ignore-scripts", ignore_scripts)];
+            npmenv::init(&dir, &cfg.layers, &cli_settings(&g, &cli, &flags));
             install::ci(&install::CiOptions {
                 dir,
                 omit: install::Omit {
@@ -274,6 +277,15 @@ fn real_main() -> Result<u8, String> {
                 }
             }
             let cfg = load_config(&dir, &cli, g.quiet)?;
+            let flags = [
+                ("ignore-scripts", ignore_scripts),
+                ("save-dev", save_type == Some(resolve::SaveType::Dev)),
+                ("save-optional", save_type == Some(resolve::SaveType::Optional)),
+                ("save-prod", save_type == Some(resolve::SaveType::Prod)),
+                ("save-peer", save_type == Some(resolve::SaveType::Peer)),
+                ("save-exact", save_exact),
+            ];
+            npmenv::init(&dir, &cfg.layers, &cli_settings(&g, &cli, &flags));
             let save_exact = save_exact || cfg.save_exact;
             resolve::run(resolve::ResolveOptions {
                 ci: install::CiOptions {
@@ -338,6 +350,9 @@ fn real_main() -> Result<u8, String> {
             } else {
                 run::find_package_root(&start).ok_or("no package.json found in this folder or above")?
             };
+            let flags = [("loglevel", silent), ("ignore-scripts", ignore_scripts)];
+            let settings = cli_settings(&g, &config::Cli::default(), &flags);
+            npmenv::init(&root, &read_layers(&root)?, &settings);
             run::run_script(&run::RunOptions {
                 root,
                 script,
@@ -375,7 +390,11 @@ fn real_main() -> Result<u8, String> {
                 rest.remove(0);
             }
             let bin = bin.ok_or("exec needs a bin name")?;
-            run::exec_bin(&project_dir(&g)?, &bin, &rest)
+            let cwd = project_dir(&g)?;
+            let root = run::find_package_root(&cwd).unwrap_or_else(|| cwd.clone());
+            let settings = cli_settings(&g, &config::Cli::default(), &[]);
+            npmenv::init(&root, &read_layers(&root)?, &settings);
+            run::exec_bin(&cwd, &bin, &rest)
         }
         // Differential testing hooks for harness/fuzz.mjs (not part of the CLI).
         "__debug" => {
@@ -424,6 +443,40 @@ fn load_config(dir: &std::path::Path, cli: &config::Cli, quiet: bool) -> Result<
     let cfg = config::Config::load(dir, cli)?;
     fetch::configure(&cfg.net, quiet)?;
     Ok(cfg)
+}
+
+/// npm's configuration layers, without judging them: for commands that
+/// install nothing.
+fn read_layers(dir: &std::path::Path) -> Result<config::Layers, String> {
+    let cli = config::Cli {
+        read_only: true,
+        ..config::Cli::default()
+    };
+    Ok(config::Config::load(dir, &cli)?.layers)
+}
+
+/// npm's command-line layer for the flags given: what scripts see as
+/// `npm_config_*`. `--prefix` is npm's; kite's own options are not npm's.
+fn cli_settings(g: &Global, cli: &config::Cli, flags: &[(&'static str, bool)]) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    if let Some(prefix) = &g.prefix {
+        out.push(("prefix", prefix.display().to_string()));
+    }
+    for (key, list) in [("omit", &cli.omit), ("include", &cli.include)] {
+        if !list.is_empty() {
+            out.push((key, list.join("\n\n")));
+        }
+    }
+    if cli.production {
+        out.push(("production", "true".to_string()));
+    }
+    for &(key, on) in flags {
+        if on {
+            // `--silent` is npm's shorthand for `--loglevel=silent`.
+            out.push((key, if key == "loglevel" { "silent" } else { "true" }.to_string()));
+        }
+    }
+    out
 }
 
 fn project_dir(g: &Global) -> Result<PathBuf, String> {

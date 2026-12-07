@@ -201,6 +201,22 @@ fn sort_nodes(lock: &Lockfile, indexes: &mut [usize]) {
     });
 }
 
+/// rebuild.js: what a package's build scripts learn about its node (the
+/// link target, for a link). A folder has no resolved or integrity, which
+/// Node passes on as "null".
+fn node_env(e: &Entry) -> Vec<(String, String)> {
+    let flag = |b: bool| if b { "1".to_string() } else { String::new() };
+    let or_null = |v: &Option<String>| v.clone().unwrap_or_else(|| "null".into());
+    vec![
+        ("npm_package_resolved".into(), or_null(&e.resolved)),
+        ("npm_package_integrity".into(), or_null(&e.integrity)),
+        ("npm_package_optional".into(), flag(e.optional)),
+        ("npm_package_dev".into(), flag(e.dev)),
+        ("npm_package_peer".into(), flag(e.peer)),
+        ("npm_package_dev_optional".into(), flag(e.dev_optional)),
+    ]
+}
+
 fn link_target<'a>(lock: &'a Lockfile, e: &Entry) -> Option<&'a Entry> {
     let target = e.resolved.as_deref()?;
     lock.entries.iter().find(|t| t.path == target)
@@ -891,20 +907,12 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
         {
             package.insert("scripts".into(), scripts.clone());
         }
-        let flag = |b: bool| if b { "1".to_string() } else { String::new() };
         dep_nodes.push(scripts::ScriptNode {
             index: i,
             location: e.path.clone(),
             cwd,
             package,
-            extra_env: vec![
-                ("npm_package_resolved".into(), e.resolved.clone().unwrap_or_default()),
-                ("npm_package_integrity".into(), e.integrity.clone().unwrap_or_default()),
-                ("npm_package_optional".into(), flag(e.optional)),
-                ("npm_package_dev".into(), flag(e.dev)),
-                ("npm_package_peer".into(), flag(e.peer)),
-                ("npm_package_dev_optional".into(), flag(e.dev_optional)),
-            ],
+            extra_env: node_env(e),
             optional: e.optional,
         });
     }
@@ -935,7 +943,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
             location: e.path.clone(),
             cwd,
             package,
-            extra_env: Vec::new(),
+            extra_env: node_env(target),
             optional: e.optional,
         });
     }

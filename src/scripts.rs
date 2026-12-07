@@ -25,7 +25,16 @@ pub struct ScriptNode {
     pub optional: bool,
 }
 
+const NO_NODE_GYP_HELP: &str =
+    "kite uses the node-gyp bundled with the npm next to `node`, or a node-gyp on PATH; install one of them";
+
 impl ScriptNode {
+    /// Whether `event` runs the `node-gyp rebuild` npm adds for a binding.gyp.
+    fn implicit_gyp(&self, event: &str) -> bool {
+        let scripts = self.package.get("scripts").and_then(Value::as_object);
+        event == "install" && !scripts.is_some_and(|s| s.contains_key("install")) && self.script(event).is_some()
+    }
+
     pub fn script(&self, event: &str) -> Option<String> {
         let scripts = self.package.get("scripts").and_then(Value::as_object);
         if let Some(s) = scripts.and_then(|s| s.get(event)).and_then(Value::as_str) {
@@ -56,6 +65,19 @@ pub fn run_phase(nodes: &[ScriptNode], event: &str, ctx: &Context) -> Result<Vec
     }
     let jobs = pool::default_jobs().saturating_sub(1).max(1);
     let results = pool::map(&todo, jobs, |(node, script)| -> Result<Option<usize>, String> {
+        let gyp_missing = || run::which("node-gyp", &run::script_path(&node.cwd, &[])).is_none();
+        // npm always has its bundled node-gyp for the build it adds itself;
+        // without one, say why instead of failing with "not found".
+        if node.implicit_gyp(event) && gyp_missing() {
+            if node.optional {
+                return Ok(Some(node.index));
+            }
+            return Err(format!(
+                "{} {event}: it has a binding.gyp, so npm builds it with `node-gyp rebuild`, \
+                 but no node-gyp was found. {NO_NODE_GYP_HELP}",
+                node.location
+            ));
+        }
         let output = spawn_captured(node, event, script, ctx).map_err(|e| format!("{} {event}: {e}", node.location))?;
         if output.status.success() {
             return Ok(None);
@@ -75,6 +97,10 @@ pub fn run_phase(nodes: &[ScriptNode], event: &str, ctx: &Context) -> Result<Vec
                 message.push_str(text.trim_end());
             }
         }
+        if output.status.code() == Some(127) && script.contains("node-gyp") && gyp_missing() {
+            message.push_str("\nkite: node-gyp was not found. ");
+            message.push_str(NO_NODE_GYP_HELP);
+        }
         Err(message)
     })?;
     Ok(results.into_iter().flatten().collect())
@@ -91,11 +117,7 @@ fn describe(status: &std::process::ExitStatus) -> String {
 
 fn base_command(cwd: &Path, package: &Map<String, Value>, event: &str, script: &str, ctx: &Context) -> Command {
     let env = run::script_env(cwd, package, event, script, ctx.command);
-    let shell = std::env::split_paths(&env.path)
-        .map(|d| d.join("sh"))
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from("/bin/sh"));
-    let mut cmd = Command::new(shell);
+    let mut cmd = Command::new(run::shell(&env.path));
     cmd.arg("-c").arg(script).current_dir(cwd).env("PATH", &env.path);
     for (k, v) in &env.vars {
         cmd.env(k, v);

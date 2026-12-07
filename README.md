@@ -286,6 +286,14 @@ guessing:
 - `kite exec` runs the binary directly instead of through a shell, so arguments are passed
   exactly as given and never globbed.
 - `kite run x --flag` passes `--flag` to the script. npm would treat it as its own option.
+- Scripts get the environment npm 10.9 gives them, including its configuration as
+  `npm_config_*` and npm's user agent (`npm/10.9.9 node/v22... linux x64 workspaces/false`),
+  so tools that check for npm, such as `only-allow npm`, accept kite. Two variables differ on
+  purpose: `npm_execpath` names the kite binary, so tools that call `$npm_execpath run ...`
+  stay in kite, and `npm_config_npm_version` is the npm kite follows, whatever npm is installed.
+- Native builds use the node-gyp bundled with the npm next to `node`, as npm does, or else a
+  node-gyp on `PATH`. With neither, a package with a `binding.gyp` fails with a message
+  saying so.
 
 ## License
 
