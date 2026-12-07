@@ -1,0 +1,151 @@
+From 8875ccc667cb7cce3ad755635d7460b230559a73 Mon Sep 17 00:00:00 2001
+From: proto <proto@local>
+Date: Mon, 7 Dec 2026 13:46:25 +0000
+Subject: [PATCH] build: one oxc arena per worker thread; finish and write in
+ the workers; compare sizes before reading old outputs
+
+---
+ src/build.rs     | 32 ++++++++++++++++++++------------
+ src/transpile.rs | 32 ++++++++++++++++++++++++++------
+ 2 files changed, 46 insertions(+), 18 deletions(-)
+
+diff --git a/src/build.rs b/src/build.rs
+index e90dbf2..6b3472d 100644
+--- a/src/build.rs
++++ b/src/build.rs
+@@ -201,7 +201,10 @@ fn relative_to(from: &Path, to: &Path) -> String {
+ /// Writes `contents` unless the file already holds exactly that, so an unchanged build
+ /// leaves file times alone.
+ fn write_if_changed(path: &Path, contents: &str) -> Result<bool, String> {
+-    if fs::read(path).is_ok_and(|existing| existing == contents.as_bytes()) {
++    // A file of another size differs: no need to read it.
++    if fs::metadata(path).is_ok_and(|m| m.len() == contents.len() as u64)
++        && fs::read(path).is_ok_and(|existing| existing == contents.as_bytes())
++    {
+         return Ok(false);
+     }
+     if let Some(parent) = path.parent() {
+@@ -340,18 +343,25 @@ pub fn build(options: &BuildOptions) -> Result<u8, String> {
+             common
+         }
+     };
+-    let mut files = Vec::with_capacity(compiled.len());
+-    for (source, result) in compiled {
+-        let relative = source.strip_prefix(&root_dir).map_err(|_| {
+-            format!(
++    // Checked for every file before anything is written.
++    for source in compiled.keys() {
++        if !source.starts_with(&root_dir) {
++            return Err(format!(
+                 "{} is not under rootDir {}; rootDir must contain every source file",
+                 source.display(),
+                 root_dir.display()
+-            )
+-        })?;
++            ));
++        }
++    }
++    let compiled: Vec<(PathBuf, std::sync::Mutex<Option<Compiled>>)> =
++        compiled.into_iter().map(|(source, c)| (source, std::sync::Mutex::new(Some(c)))).collect();
++    // Every file compiled, so writing starts: each worker names, finishes and writes its files.
++    let changed: usize = pool::map(&compiled, options.jobs, |(source, slot)| -> Result<usize, String> {
++        let result = slot.lock().unwrap().take().expect("each file is finished once");
++        let relative = source.strip_prefix(&root_dir).expect("checked above");
+         let target = project.out_dir.join(relative).with_extension(result.extension);
+         let name = file_name(&target);
+-        let from = relative_to(target.parent().unwrap_or(Path::new("/")), &source);
++        let from = relative_to(target.parent().unwrap_or(Path::new("/")), source);
+         let written = result.output.finish(
+             &result.text,
+             project.options,
+@@ -360,10 +370,7 @@ pub fn build(options: &BuildOptions) -> Result<u8, String> {
+                 source: &from,
+             },
+         )?;
+-        files.push((target, written));
+-    }
+-    let changed: usize = pool::map(&files, options.jobs, |(target, written)| -> Result<usize, String> {
+-        let mut changed = usize::from(write_if_changed(target, &written.code)?);
++        let mut changed = usize::from(write_if_changed(&target, &written.code)?);
+         if let Some(map) = &written.map {
+             let mut path = target.clone().into_os_string();
+             path.push(".map");
+@@ -373,6 +380,7 @@ pub fn build(options: &BuildOptions) -> Result<u8, String> {
+     })?
+     .into_iter()
+     .sum();
++    let files = &compiled;
+     if !options.quiet {
+         println!(
+             "kite: built {} files to {} ({changed} written) in {:.2}s",
+diff --git a/src/transpile.rs b/src/transpile.rs
+index 951ff64..1f95c5c 100644
+--- a/src/transpile.rs
++++ b/src/transpile.rs
+@@ -502,8 +502,25 @@ fn reference_paths(source: &str) -> Vec<String> {
+ /// What a declaration file names. It emits nothing itself, but tsc compiles the project
+ /// files it imports like any others.
+ pub fn scan_declaration(path: &Path, source: &str) -> Result<(Vec<String>, Vec<String>), String> {
+-    let allocator = Allocator::default();
+-    let parsed = Parser::new(&allocator, source, SourceType::d_ts()).parse();
++    with_arena(|allocator| scan_declaration_in(allocator, path, source))
++}
++
++thread_local! {
++    /// One arena per worker thread, emptied before each file: it settles at the size of the
++    /// largest file and is not handed back to the system in between (oxc's own advice).
++    static ARENA: std::cell::RefCell<Allocator> = std::cell::RefCell::new(Allocator::default());
++}
++
++fn with_arena<R>(f: impl FnOnce(&Allocator) -> R) -> R {
++    ARENA.with(|cell| {
++        let mut arena = cell.borrow_mut();
++        arena.reset();
++        f(&arena)
++    })
++}
++
++fn scan_declaration_in(allocator: &Allocator, path: &Path, source: &str) -> Result<(Vec<String>, Vec<String>), String> {
++    let parsed = Parser::new(allocator, source, SourceType::d_ts()).parse();
+     if parsed.fatal_error {
+         let detail = parsed
+             .diagnostics
+@@ -528,6 +545,10 @@ pub fn scan_declaration(path: &Path, source: &str) -> Result<(Vec<String>, Vec<S
+ /// Compiles one TypeScript source file. `path` is used for messages and to tell `.mts`
+ /// from `.ts`.
+ pub fn transpile(path: &Path, source: &str, options: Options) -> Result<Output, String> {
++    with_arena(|allocator| transpile_in(allocator, path, source, options))
++}
++
++fn transpile_in(allocator: &Allocator, path: &Path, source: &str, options: Options) -> Result<Output, String> {
+     let shown = path.display();
+     let refusal = |span: Span, what: &str| {
+         format!(
+@@ -541,8 +562,7 @@ pub fn transpile(path: &Path, source: &str, options: Options) -> Result<Output,
+             "{shown}: kite build does not compile JSX yet; use tsc for this project"
+         ));
+     }
+-    let allocator = Allocator::default();
+-    let parsed = Parser::new(&allocator, source, source_type).parse();
++    let parsed = Parser::new(allocator, source, source_type).parse();
+     if parsed.fatal_error || !parsed.diagnostics.is_empty() {
+         let detail = parsed
+             .diagnostics
+@@ -586,12 +606,12 @@ pub fn transpile(path: &Path, source: &str, options: Options) -> Result<Output,
+     // Nothing is lowered: only targets where tsc lowers nothing either are accepted.
+     let mut transform = TransformOptions::from_target("esnext")?;
+     transform.typescript.only_remove_type_imports = options.verbatim_module_syntax;
+-    let transformed = Transformer::new(&allocator, path, &transform).build_with_scoping(scoping, &mut program);
++    let transformed = Transformer::new(allocator, path, &transform).build_with_scoping(scoping, &mut program);
+     if let Some(error) = transformed.diagnostics.first() {
+         return Err(format!("{shown}: {error}"));
+     }
+     if options.es2015_module
+-        && let Err(span) = rewrite_export_star_as(&allocator, &mut program, source)
++        && let Err(span) = rewrite_export_star_as(allocator, &mut program, source)
+     {
+         return Err(refusal(
+             span,
+-- 
+2.43.0
+

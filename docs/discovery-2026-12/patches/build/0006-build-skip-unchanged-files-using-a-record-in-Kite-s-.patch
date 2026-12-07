@@ -1,0 +1,560 @@
+From 7787b94d15f6ca1a95d7ea2357dd80e280228e2f Mon Sep 17 00:00:00 2001
+From: proto <proto@local>
+Date: Mon, 7 Dec 2026 14:25:19 +0000
+Subject: [PATCH] build: skip unchanged files using a record in Kite's cache
+ dir (stat incl. ctime, racy-clean files verified by SHA-1; key = binary +
+ resolved project)
+
+---
+ src/build.rs      | 218 ++++++++++++++++++++++++++++++++++++++--------
+ src/buildcache.rs | 203 ++++++++++++++++++++++++++++++++++++++++++
+ src/main.rs       |   1 +
+ 3 files changed, 384 insertions(+), 38 deletions(-)
+ create mode 100644 src/buildcache.rs
+
+diff --git a/src/build.rs b/src/build.rs
+index 6b3472d..b619630 100644
+--- a/src/build.rs
++++ b/src/build.rs
+@@ -8,6 +8,7 @@ use std::time::Instant;
+ 
+ use serde_json::Value;
+ 
++use crate::buildcache::{self, Entry, Record, Seen, Stamp};
+ use crate::pool;
+ use crate::transpile::{self, Names, Output};
+ use crate::tsconfig::{self, Project, normalize};
+@@ -218,24 +219,63 @@ struct Compiled {
+     text: String,
+     output: Output,
+     extension: &'static str,
++    source: Seen,
++    specifiers: Vec<String>,
++    references: Vec<String>,
+ }
+ 
+-/// What one file contributed: its compiled form, unless it is a declaration file, and
+-/// the modules and reference paths it names.
++/// What one file contributed: its compiled form, its record entry when the last build's still
++/// holds, or for a declaration file only what it names.
+ struct Read {
+     compiled: Option<Compiled>,
++    cached: Option<Entry>,
++    declaration: Option<Seen>,
+     specifiers: Vec<String>,
+     references: Vec<String>,
+ }
+ 
++/// The files of one build: compiled now, unchanged since the record (with their output
++/// extension), and declaration files.
++struct Sources {
++    compiled: BTreeMap<PathBuf, Compiled>,
++    cached: BTreeMap<PathBuf, (Entry, &'static str)>,
++    declarations: Vec<(PathBuf, Entry)>,
++}
++
++fn compile_one(project: &Project, source: &Path, extension: &'static str) -> Result<Compiled, String> {
++    let stamp = Stamp::of(source).ok_or_else(|| format!("{}: cannot read", source.display()))?;
++    let text = fs::read_to_string(source).map_err(|e| format!("{}: {e}", source.display()))?;
++    let hash = buildcache::sha1_hex(text.as_bytes());
++    // Under `auto`, an `.mts` file is a module by its name alone.
++    let by_name = project.auto_detection && extension == "mjs";
++    let options = transpile::Options {
++        force_module: project.options.force_module || by_name,
++        ..project.options
++    };
++    let mut output = transpile::transpile(source, &text, options)?;
++    Ok(Compiled {
++        specifiers: std::mem::take(&mut output.specifiers),
++        references: std::mem::take(&mut output.references),
++        text,
++        output,
++        extension,
++        source: Seen { stamp, hash },
++    })
++}
++
+ /// Compiles the selected files and, as tsc does, every project file they import, however
+-/// far that leads. Declaration files are read for their imports only. Nothing is written
++/// far that leads. Declaration files are read for their imports only. A file the record says
++/// is unchanged is not read again; its imports come from the record. Nothing is written
+ /// here, so a refusal leaves the old build untouched.
+-fn compile_all(project: &Project, jobs: usize) -> Result<BTreeMap<PathBuf, Compiled>, String> {
++fn compile_all(project: &Project, jobs: usize, record: &Record) -> Result<Sources, String> {
+     let mut modules = HashMap::new();
+     let mut round: Vec<PathBuf> = project.files.iter().chain(&project.declarations).cloned().collect();
+     let mut known: BTreeSet<PathBuf> = round.iter().cloned().collect();
+-    let mut compiled = BTreeMap::new();
++    let mut out = Sources {
++        compiled: BTreeMap::new(),
++        cached: BTreeMap::new(),
++        declarations: Vec::new(),
++    };
+     while !round.is_empty() {
+         let mut batch = Vec::with_capacity(round.len());
+         for source in round.drain(..) {
+@@ -248,37 +288,39 @@ fn compile_all(project: &Project, jobs: usize) -> Result<BTreeMap<PathBuf, Compi
+             batch.push((source, extension));
+         }
+         let read = pool::map(&batch, jobs, |(source, extension)| -> Result<Read, String> {
+-            let text = fs::read_to_string(source).map_err(|e| format!("{}: {e}", source.display()))?;
++            if let Some(entry) = record.files.get(source)
++                && record.unchanged(source, &entry.source)
++            {
++                return Ok(Read {
++                    compiled: None,
++                    cached: Some(entry.clone()),
++                    declaration: None,
++                    specifiers: entry.specifiers.clone(),
++                    references: entry.references.clone(),
++                });
++            }
+             let Some(extension) = *extension else {
++                let stamp = Stamp::of(source).ok_or_else(|| format!("{}: cannot read", source.display()))?;
++                let text = fs::read_to_string(source).map_err(|e| format!("{}: {e}", source.display()))?;
+                 let (specifiers, references) = transpile::scan_declaration(source, &text)?;
+                 return Ok(Read {
+                     compiled: None,
++                    cached: None,
++                    declaration: Some(Seen { stamp, hash: buildcache::sha1_hex(text.as_bytes()) }),
+                     specifiers,
+                     references,
+                 });
+             };
+-            // Under `auto`, an `.mts` file is a module by its name alone.
+-            let by_name = project.auto_detection && extension == "mjs";
+-            let options = transpile::Options {
+-                force_module: project.options.force_module || by_name,
+-                ..project.options
+-            };
+-            let mut output = transpile::transpile(source, &text, options)?;
+-            let (specifiers, references) = (
+-                std::mem::take(&mut output.specifiers),
+-                std::mem::take(&mut output.references),
+-            );
++            let mut compiled = compile_one(project, source, extension)?;
+             Ok(Read {
+-                compiled: Some(Compiled {
+-                    text,
+-                    output,
+-                    extension,
+-                }),
+-                specifiers,
+-                references,
++                specifiers: std::mem::take(&mut compiled.specifiers),
++                references: std::mem::take(&mut compiled.references),
++                compiled: Some(compiled),
++                cached: None,
++                declaration: None,
+             })
+         })?;
+-        for ((source, _), file) in batch.into_iter().zip(read) {
++        for ((source, extension), file) in batch.into_iter().zip(read) {
+             let dir = source.parent().unwrap_or(Path::new("/")).to_path_buf();
+             let found = file
+                 .specifiers
+@@ -295,12 +337,25 @@ fn compile_all(project: &Project, jobs: usize) -> Result<BTreeMap<PathBuf, Compi
+                     round.push(next);
+                 }
+             }
+-            if let Some(result) = file.compiled {
+-                compiled.insert(source, result);
++            match (file.compiled, file.cached, file.declaration, extension) {
++                (Some(mut result), _, _, _) => {
++                    result.specifiers = file.specifiers;
++                    result.references = file.references;
++                    out.compiled.insert(source, result);
++                }
++                (None, Some(entry), _, Some(extension)) => {
++                    out.cached.insert(source, (entry, extension));
++                }
++                (None, Some(entry), _, None) => out.declarations.push((source, entry)),
++                (None, None, Some(seen), _) => out.declarations.push((
++                    source,
++                    Entry { source: seen, specifiers: file.specifiers, references: file.references, outputs: Vec::new() },
++                )),
++                _ => unreachable!("every file is compiled, cached or a declaration"),
+             }
+         }
+     }
+-    Ok(compiled)
++    Ok(out)
+ }
+ 
+ pub fn build(options: &BuildOptions) -> Result<u8, String> {
+@@ -322,9 +377,18 @@ pub fn build(options: &BuildOptions) -> Result<u8, String> {
+             .ok_or_else(|| format!("no tsconfig.json found in {} or above", options.start.display()))?,
+     };
+     let project = tsconfig::load_project(&config, options.skip_declarations)?;
+-    let compiled = compile_all(&project, options.jobs)?;
++    let record_path = buildcache::record_path(&std::path::absolute(&config).unwrap_or(config.clone()));
++    let record = match &record_path {
++        Some(path) => buildcache::load(path, &buildcache::key(&format!("{project:?}"))),
++        None => Record::default(),
++    };
++    let Sources {
++        mut compiled,
++        mut cached,
++        declarations,
++    } = compile_all(&project, options.jobs, &record)?;
+ 
+-    let sources: Vec<PathBuf> = compiled.keys().cloned().collect();
++    let sources: Vec<PathBuf> = compiled.keys().chain(cached.keys()).cloned().collect();
+     let root_dir = match (&project.root_dir, sources.is_empty(), project.root_default) {
+         (Some(set), _, _) => set.clone(),
+         (None, true, _) => project.out_dir.clone(),
+@@ -344,7 +408,7 @@ pub fn build(options: &BuildOptions) -> Result<u8, String> {
+         }
+     };
+     // Checked for every file before anything is written.
+-    for source in compiled.keys() {
++    for source in &sources {
+         if !source.starts_with(&root_dir) {
+             return Err(format!(
+                 "{} is not under rootDir {}; rootDir must contain every source file",
+@@ -353,10 +417,43 @@ pub fn build(options: &BuildOptions) -> Result<u8, String> {
+             ));
+         }
+     }
++    let targets = |source: &Path, extension: &str| -> Vec<PathBuf> {
++        let relative = source.strip_prefix(&root_dir).expect("checked above");
++        let target = project.out_dir.join(relative).with_extension(extension);
++        let mut all = vec![target.clone()];
++        if project.options.source_maps == transpile::SourceMaps::File {
++            let mut map = target.into_os_string();
++            map.push(".map");
++            all.push(PathBuf::from(map));
++        }
++        all
++    };
++    // An unchanged file whose outputs are not what was written last time is compiled again.
++    let stale: Vec<(PathBuf, &'static str)> = cached
++        .iter()
++        .filter(|(source, (entry, extension))| {
++            let expected = targets(source, extension);
++            !(entry.outputs.len() == expected.len()
++                && entry
++                    .outputs
++                    .iter()
++                    .zip(&expected)
++                    .all(|((path, seen), want)| path == want && record.unchanged(path, seen)))
++        })
++        .map(|(source, (_, extension))| (source.clone(), *extension))
++        .collect();
++    for (source, result) in stale
++        .iter()
++        .map(|(s, _)| s.clone())
++        .zip(pool::map(&stale, options.jobs, |(source, extension)| compile_one(&project, source, extension))?)
++    {
++        cached.remove(&source);
++        compiled.insert(source, result);
++    }
+     let compiled: Vec<(PathBuf, std::sync::Mutex<Option<Compiled>>)> =
+         compiled.into_iter().map(|(source, c)| (source, std::sync::Mutex::new(Some(c)))).collect();
+     // Every file compiled, so writing starts: each worker names, finishes and writes its files.
+-    let changed: usize = pool::map(&compiled, options.jobs, |(source, slot)| -> Result<usize, String> {
++    let results = pool::map(&compiled, options.jobs, |(source, slot)| -> Result<(usize, Entry), String> {
+         let result = slot.lock().unwrap().take().expect("each file is finished once");
+         let relative = source.strip_prefix(&root_dir).expect("checked above");
+         let target = project.out_dir.join(relative).with_extension(result.extension);
+@@ -371,19 +468,33 @@ pub fn build(options: &BuildOptions) -> Result<u8, String> {
+             },
+         )?;
+         let mut changed = usize::from(write_if_changed(&target, &written.code)?);
++        let seen = |path: &Path, text: &str| Stamp::of(path).map(|stamp| (path.to_path_buf(), Seen { stamp, hash: buildcache::sha1_hex(text.as_bytes()) }));
++        let mut outputs: Vec<_> = seen(&target, &written.code).into_iter().collect();
+         if let Some(map) = &written.map {
+             let mut path = target.clone().into_os_string();
+             path.push(".map");
+             changed += usize::from(write_if_changed(Path::new(&path), map)?);
++            outputs.extend(seen(Path::new(&path), map));
+         }
+-        Ok(changed)
+-    })?
+-    .into_iter()
+-    .sum();
+-    let files = &compiled;
++        let entry = Entry { source: result.source, specifiers: result.specifiers, references: result.references, outputs };
++        Ok((changed, entry))
++    })?;
++    let mut changed = 0;
++    let mut next = Record { key: record.key.clone(), ..Record::default() };
++    for ((source, _), (written, entry)) in compiled.iter().zip(results) {
++        changed += written;
++        next.files.insert(source.clone(), entry);
++    }
++    let reused = cached.len();
++    next.files.extend(cached.into_iter().map(|(source, (entry, _))| (source, entry)));
++    next.files.extend(declarations);
++    if let Some(path) = &record_path {
++        buildcache::save(path, &next);
++    }
++    let files = sources;
+     if !options.quiet {
+         println!(
+-            "kite: built {} files to {} ({changed} written) in {:.2}s",
++            "kite: built {} files to {} ({changed} written, {reused} unchanged) in {:.2}s",
+             files.len(),
+             project
+                 .out_dir
+@@ -588,6 +699,37 @@ mod tests {
+         fs::remove_dir_all(dir).unwrap();
+     }
+ 
++    #[test]
++    fn the_record_skips_unchanged_files_and_never_keeps_a_stale_output() {
++        let cache = std::env::temp_dir().join(format!("kite-build-cache-{}", std::process::id()));
++        // SAFETY: tests that read KITE_BUILD_CACHE all set it to a value that works for them.
++        unsafe { std::env::set_var("KITE_BUILD_CACHE", &cache) };
++        let dir = project(
++            "cache",
++            &[MODULE, ("tsconfig.json", CONFIG), ("src/a.ts", "export const a = 1;\n"), ("src/b.ts", "export const b = 1;\n")],
++        );
++        assert_eq!(run(&dir, None), Ok(0));
++        let record = buildcache::record_path(&dir.join("tsconfig.json")).unwrap();
++        assert!(record.is_file());
++        // A same-size edit within the racy window is still seen (the hash differs).
++        fs::write(dir.join("src/a.ts"), "export const a = 2;\n").unwrap();
++        assert_eq!(run(&dir, None), Ok(0));
++        assert!(fs::read_to_string(dir.join("dist/a.js")).unwrap().contains("a = 2"));
++        // A tampered output is rewritten, a deleted one written again.
++        fs::write(dir.join("dist/b.js"), "export const b = 9;\n").unwrap();
++        fs::remove_file(dir.join("dist/a.js.map")).unwrap();
++        assert_eq!(run(&dir, None), Ok(0));
++        assert!(fs::read_to_string(dir.join("dist/b.js")).unwrap().contains("b = 1"));
++        assert!(dir.join("dist/a.js.map").is_file());
++        // An option change discards the record.
++        fs::write(dir.join("tsconfig.json"), CONFIG.replace("\"sourceMap\": true", "\"sourceMap\": true, \"removeComments\": true")).unwrap();
++        fs::write(dir.join("src/b.ts"), "// c\nexport const b = 1;\n").unwrap();
++        assert_eq!(run(&dir, None), Ok(0));
++        assert!(!fs::read_to_string(dir.join("dist/b.js")).unwrap().contains("// c"));
++        fs::remove_dir_all(dir).unwrap();
++        let _ = fs::remove_dir_all(cache);
++    }
++
+     #[test]
+     fn a_refused_file_leaves_the_previous_build_alone() {
+         let dir = project(
+diff --git a/src/buildcache.rs b/src/buildcache.rs
+new file mode 100644
+index 0000000..2bd1140
+--- /dev/null
++++ b/src/buildcache.rs
+@@ -0,0 +1,203 @@
++//! What the last `kite build` of a project read and wrote, kept in Kite's cache folder (never
++//! in the project or outDir), so an unchanged file is not compiled again.
++//!
++//! A file is trusted unchanged only when its size, inode, device, modification time and
++//! change time (`ctime`, which the kernel sets on every write and no user call can set back)
++//! all equal what was recorded. As in git's "racy clean" rule, a file whose recorded change
++//! time is within [`RACY_NS`] of the moment the record was written could have changed again
++//! within the same clock tick, so it is trusted only if its contents still hash to the
++//! recorded SHA-1. Everything else that decides the output (Kite's binary, every resolved
++//! option and the selected file list) is folded into the record's key; a different key
++//! discards the record.
++
++use std::collections::HashMap;
++use std::fs;
++use std::os::unix::fs::MetadataExt;
++use std::path::{Path, PathBuf};
++use std::time::{SystemTime, UNIX_EPOCH};
++
++use serde_json::{Map, Value, json};
++use sha1::{Digest, Sha1};
++
++/// File systems with coarse clocks (FAT: 2 s) still give distinct ticks outside this window.
++const RACY_NS: i128 = 3_000_000_000;
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Stamp {
++    size: u64,
++    mtime: i128,
++    ctime: i128,
++    ino: u64,
++    dev: u64,
++}
++
++impl Stamp {
++    pub fn of(path: &Path) -> Option<Stamp> {
++        let m = fs::metadata(path).ok()?;
++        Some(Stamp {
++            size: m.len(),
++            mtime: m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128,
++            ctime: m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128,
++            ino: m.ino(),
++            dev: m.dev(),
++        })
++    }
++
++    fn to_json(&self) -> Value {
++        json!([self.size, self.mtime.to_string(), self.ctime.to_string(), self.ino, self.dev])
++    }
++
++    fn from_json(v: &Value) -> Option<Stamp> {
++        let a = v.as_array()?;
++        Some(Stamp {
++            size: a.first()?.as_u64()?,
++            mtime: a.get(1)?.as_str()?.parse().ok()?,
++            ctime: a.get(2)?.as_str()?.parse().ok()?,
++            ino: a.get(3)?.as_u64()?,
++            dev: a.get(4)?.as_u64()?,
++        })
++    }
++}
++
++pub fn sha1_hex(bytes: &[u8]) -> String {
++    Sha1::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
++}
++
++pub fn now_ns() -> i128 {
++    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i128).unwrap_or(0)
++}
++
++/// A file as last seen: its stamp and the SHA-1 of its contents.
++#[derive(Clone, Debug)]
++pub struct Seen {
++    pub stamp: Stamp,
++    pub hash: String,
++}
++
++/// One source file of the last build.
++#[derive(Clone, Debug)]
++pub struct Entry {
++    pub source: Seen,
++    pub specifiers: Vec<String>,
++    pub references: Vec<String>,
++    /// What it was compiled to (none for a declaration file).
++    pub outputs: Vec<(PathBuf, Seen)>,
++}
++
++#[derive(Default)]
++pub struct Record {
++    pub key: String,
++    /// When the record was written; see the module comment.
++    pub written: i128,
++    pub files: HashMap<PathBuf, Entry>,
++}
++
++impl Record {
++    /// Whether `path` still is what `seen` describes.
++    pub fn unchanged(&self, path: &Path, seen: &Seen) -> bool {
++        if Stamp::of(path).as_ref() != Some(&seen.stamp) {
++            return false;
++        }
++        if seen.stamp.ctime < self.written - RACY_NS {
++            return true;
++        }
++        fs::read(path).is_ok_and(|bytes| sha1_hex(&bytes) == seen.hash)
++    }
++}
++
++/// Where a project's record lives, or `None` when `KITE_BUILD_CACHE=off`.
++pub fn record_path(config: &Path) -> Option<PathBuf> {
++    let dir = match std::env::var_os("KITE_BUILD_CACHE").filter(|v| !v.is_empty()) {
++        Some(v) if v == "off" => return None,
++        Some(v) => PathBuf::from(v),
++        None => crate::store::Store::default_root().join("build"),
++    };
++    Some(dir.join(format!("{}.json", sha1_hex(config.as_os_str().as_encoded_bytes()))))
++}
++
++fn seen_json(seen: &Seen) -> Value {
++    json!({ "stamp": seen.stamp.to_json(), "sha1": seen.hash })
++}
++
++fn seen_from(v: &Value) -> Option<Seen> {
++    Some(Seen {
++        stamp: Stamp::from_json(v.get("stamp")?)?,
++        hash: v.get("sha1")?.as_str()?.to_string(),
++    })
++}
++
++fn strings(v: Option<&Value>) -> Option<Vec<String>> {
++    v?.as_array()?.iter().map(|s| s.as_str().map(str::to_string)).collect()
++}
++
++/// The record for `key`, or an empty one when there is none, it is unreadable or it was
++/// written for another key.
++pub fn load(path: &Path, key: &str) -> Record {
++    let parsed = fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
++    let Some(value) = parsed.filter(|v| v.get("key").and_then(Value::as_str) == Some(key)) else {
++        return Record { key: key.to_string(), ..Record::default() };
++    };
++    let mut files = HashMap::new();
++    if let Some(map) = value.get("files").and_then(Value::as_object) {
++        for (source, entry) in map {
++            let parsed = (|| {
++                Some(Entry {
++                    source: seen_from(entry.get("source")?)?,
++                    specifiers: strings(entry.get("specifiers"))?,
++                    references: strings(entry.get("references"))?,
++                    outputs: entry
++                        .get("outputs")?
++                        .as_array()?
++                        .iter()
++                        .map(|o| Some((PathBuf::from(o.get("path")?.as_str()?), seen_from(o)?)))
++                        .collect::<Option<_>>()?,
++                })
++            })();
++            if let Some(entry) = parsed {
++                files.insert(PathBuf::from(source), entry);
++            }
++        }
++    }
++    Record {
++        key: key.to_string(),
++        written: value.get("written").and_then(Value::as_str).and_then(|s| s.parse().ok()).unwrap_or(0),
++        files,
++    }
++}
++
++/// Writes the record atomically (a temporary file, then a rename). A failure only costs the
++/// next build its shortcut, so it is ignored.
++pub fn save(path: &Path, record: &Record) {
++    let mut files = Map::new();
++    for (source, entry) in &record.files {
++        let outputs: Vec<Value> = entry
++            .outputs
++            .iter()
++            .map(|(p, seen)| {
++                let mut o = seen_json(seen);
++                o["path"] = Value::from(p.to_string_lossy().into_owned());
++                o
++            })
++            .collect();
++        files.insert(
++            source.to_string_lossy().into_owned(),
++            json!({ "source": seen_json(&entry.source), "specifiers": entry.specifiers,
++                    "references": entry.references, "outputs": outputs }),
++        );
++    }
++    let value = json!({ "key": record.key, "written": now_ns().to_string(), "files": files });
++    let Some(dir) = path.parent() else { return };
++    if fs::create_dir_all(dir).is_err() {
++        return;
++    }
++    let temp = dir.join(format!(".{}.{}", std::process::id(), path.file_name().unwrap_or_default().to_string_lossy()));
++    if fs::write(&temp, value.to_string()).is_ok() && fs::rename(&temp, path).is_err() {
++        let _ = fs::remove_file(&temp);
++    }
++}
++
++/// Everything besides the files themselves that decides what a build writes.
++pub fn key(project_debug: &str) -> String {
++    let exe = std::env::current_exe().ok().and_then(|p| Stamp::of(&p));
++    sha1_hex(format!("{} {exe:?} {project_debug}", env!("CARGO_PKG_VERSION")).as_bytes())
++}
+diff --git a/src/main.rs b/src/main.rs
+index 54ad127..405bd53 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,5 +1,6 @@
+ mod bins;
+ mod build;
++mod buildcache;
+ mod collate;
+ mod config;
+ mod extract;
+-- 
+2.43.0
+

@@ -1,0 +1,1088 @@
+From c3a265c07107c14a45caec5a9432d9a1b3836de9 Mon Sep 17 00:00:00 2001
+From: proto <proto@local>
+Date: Mon, 7 Dec 2026 12:40:10 +0000
+Subject: [PATCH] build: select tsconfig defaults by the installed TypeScript
+ major (5/6/7); refuse what the versions disagree on when none is installed;
+ parity harness for 6.x/7.x
+
+---
+ harness/build-parity.sh                       |  16 +-
+ harness/matrix/fixtures.mjs                   |  59 +++++++
+ harness/matrix/run.mjs                        |   4 +
+ src/build.rs                                  |  23 ++-
+ src/transpile.rs                              |  10 ++
+ src/tsconfig.rs                               | 159 ++++++++++++++++--
+ .../always-strict-false-ignore/package.json   |   1 +
+ .../always-strict-false-ignore/src/index.ts   |   2 +
+ .../always-strict-false-ignore/src/lib.ts     |   1 +
+ .../always-strict-false-ignore/src/script.ts  |   2 +
+ .../always-strict-false-ignore/tsconfig.json  |   1 +
+ .../always-strict-false/package.json          |   1 +
+ .../always-strict-false/src/index.ts          |   2 +
+ .../always-strict-false/src/lib.ts            |   1 +
+ .../always-strict-false/src/script.ts         |   2 +
+ .../always-strict-false/tsconfig.json         |   1 +
+ .../ts-versions/base-url-ignore/lib/x.ts      |   1 +
+ .../ts-versions/base-url-ignore/package.json  |   1 +
+ .../ts-versions/base-url-ignore/src/index.ts  |   2 +
+ .../ts-versions/base-url-ignore/tsconfig.json |   1 +
+ tests/fixtures/ts-versions/base-url/lib/x.ts  |   1 +
+ .../ts-versions/base-url/package.json         |   1 +
+ .../ts-versions/base-url/src/index.ts         |   2 +
+ .../ts-versions/base-url/tsconfig.json        |   1 +
+ .../ts-versions/module-node16/package.json    |   1 +
+ .../ts-versions/module-node16/src/index.ts    |   2 +
+ .../ts-versions/module-node16/src/lib.ts      |   1 +
+ .../ts-versions/module-node16/src/script.ts   |   2 +
+ .../ts-versions/module-node16/tsconfig.json   |   1 +
+ .../ts-versions/no-module/package.json        |   1 +
+ .../ts-versions/no-module/src/index.ts        |   2 +
+ .../fixtures/ts-versions/no-module/src/lib.ts |   1 +
+ .../ts-versions/no-module/src/script.ts       |   2 +
+ .../ts-versions/no-module/tsconfig.json       |   1 +
+ .../no-rootdir-sourcemap/package.json         |   1 +
+ .../no-rootdir-sourcemap/src/index.ts         |   2 +
+ .../no-rootdir-sourcemap/src/lib.ts           |   1 +
+ .../no-rootdir-sourcemap/src/script.ts        |   2 +
+ .../no-rootdir-sourcemap/tsconfig.json        |   1 +
+ .../ts-versions/no-rootdir/package.json       |   1 +
+ .../ts-versions/no-rootdir/src/index.ts       |   2 +
+ .../ts-versions/no-rootdir/src/lib.ts         |   1 +
+ .../ts-versions/no-rootdir/src/script.ts      |   2 +
+ .../ts-versions/no-rootdir/tsconfig.json      |   1 +
+ .../ts-versions/no-strict/package.json        |   1 +
+ .../ts-versions/no-strict/src/index.ts        |   2 +
+ .../fixtures/ts-versions/no-strict/src/lib.ts |   1 +
+ .../ts-versions/no-strict/src/script.ts       |   2 +
+ .../ts-versions/no-strict/tsconfig.json       |   1 +
+ .../ts-versions/no-target/package.json        |   1 +
+ .../ts-versions/no-target/src/index.ts        |   2 +
+ .../fixtures/ts-versions/no-target/src/lib.ts |   1 +
+ .../ts-versions/no-target/src/script.ts       |   2 +
+ .../ts-versions/no-target/tsconfig.json       |   1 +
+ .../ts-versions/nothing-set/package.json      |   1 +
+ .../ts-versions/nothing-set/src/index.ts      |   2 +
+ .../ts-versions/nothing-set/src/lib.ts        |   1 +
+ .../ts-versions/nothing-set/src/script.ts     |   2 +
+ .../ts-versions/nothing-set/tsconfig.json     |   1 +
+ .../ts-versions/strict-false/package.json     |   1 +
+ .../ts-versions/strict-false/src/index.ts     |   2 +
+ .../ts-versions/strict-false/src/lib.ts       |   1 +
+ .../ts-versions/strict-false/src/script.ts    |   2 +
+ .../ts-versions/strict-false/tsconfig.json    |   1 +
+ .../ts-versions/target-es2025/package.json    |   1 +
+ .../ts-versions/target-es2025/src/index.ts    |   2 +
+ .../ts-versions/target-es2025/src/lib.ts      |   1 +
+ .../ts-versions/target-es2025/src/script.ts   |   2 +
+ .../ts-versions/target-es2025/tsconfig.json   |   1 +
+ .../ts-versions/target-es2026/package.json    |   1 +
+ .../ts-versions/target-es2026/src/index.ts    |   2 +
+ .../ts-versions/target-es2026/src/lib.ts      |   1 +
+ .../ts-versions/target-es2026/src/script.ts   |   2 +
+ .../ts-versions/target-es2026/tsconfig.json   |   1 +
+ 74 files changed, 343 insertions(+), 22 deletions(-)
+ create mode 100644 harness/matrix/fixtures.mjs
+ create mode 100644 tests/fixtures/ts-versions/always-strict-false-ignore/package.json
+ create mode 100644 tests/fixtures/ts-versions/always-strict-false-ignore/src/index.ts
+ create mode 100644 tests/fixtures/ts-versions/always-strict-false-ignore/src/lib.ts
+ create mode 100644 tests/fixtures/ts-versions/always-strict-false-ignore/src/script.ts
+ create mode 100644 tests/fixtures/ts-versions/always-strict-false-ignore/tsconfig.json
+ create mode 100644 tests/fixtures/ts-versions/always-strict-false/package.json
+ create mode 100644 tests/fixtures/ts-versions/always-strict-false/src/index.ts
+ create mode 100644 tests/fixtures/ts-versions/always-strict-false/src/lib.ts
+ create mode 100644 tests/fixtures/ts-versions/always-strict-false/src/script.ts
+ create mode 100644 tests/fixtures/ts-versions/always-strict-false/tsconfig.json
+ create mode 100644 tests/fixtures/ts-versions/base-url-ignore/lib/x.ts
+ create mode 100644 tests/fixtures/ts-versions/base-url-ignore/package.json
+ create mode 100644 tests/fixtures/ts-versions/base-url-ignore/src/index.ts
+ create mode 100644 tests/fixtures/ts-versions/base-url-ignore/tsconfig.json
+ create mode 100644 tests/fixtures/ts-versions/base-url/lib/x.ts
+ create mode 100644 tests/fixtures/ts-versions/base-url/package.json
+ create mode 100644 tests/fixtures/ts-versions/base-url/src/index.ts
+ create mode 100644 tests/fixtures/ts-versions/base-url/tsconfig.json
+ create mode 100644 tests/fixtures/ts-versions/module-node16/package.json
+ create mode 100644 tests/fixtures/ts-versions/module-node16/src/index.ts
+ create mode 100644 tests/fixtures/ts-versions/module-node16/src/lib.ts
+ create mode 100644 tests/fixtures/ts-versions/module-node16/src/script.ts
+ create mode 100644 tests/fixtures/ts-versions/module-node16/tsconfig.json
+ create mode 100644 tests/fixtures/ts-versions/no-module/package.json
+ create mode 100644 tests/fixtures/ts-versions/no-module/src/index.ts
+ create mode 100644 tests/fixtures/ts-versions/no-module/src/lib.ts
+ create mode 100644 tests/fixtures/ts-versions/no-module/src/script.ts
+ create mode 100644 tests/fixtures/ts-versions/no-module/tsconfig.json
+ create mode 100644 tests/fixtures/ts-versions/no-rootdir-sourcemap/package.json
+ create mode 100644 tests/fixtures/ts-versions/no-rootdir-sourcemap/src/index.ts
+ create mode 100644 tests/fixtures/ts-versions/no-rootdir-sourcemap/src/lib.ts
+ create mode 100644 tests/fixtures/ts-versions/no-rootdir-sourcemap/src/script.ts
+ create mode 100644 tests/fixtures/ts-versions/no-rootdir-sourcemap/tsconfig.json
+ create mode 100644 tests/fixtures/ts-versions/no-rootdir/package.json
+ create mode 100644 tests/fixtures/ts-versions/no-rootdir/src/index.ts
+ create mode 100644 tests/fixtures/ts-versions/no-rootdir/src/lib.ts
+ create mode 100644 tests/fixtures/ts-versions/no-rootdir/src/script.ts
+ create mode 100644 tests/fixtures/ts-versions/no-rootdir/tsconfig.json
+ create mode 100644 tests/fixtures/ts-versions/no-strict/package.json
+ create mode 100644 tests/fixtures/ts-versions/no-strict/src/index.ts
+ create mode 100644 tests/fixtures/ts-versions/no-strict/src/lib.ts
+ create mode 100644 tests/fixtures/ts-versions/no-strict/src/script.ts
+ create mode 100644 tests/fixtures/ts-versions/no-strict/tsconfig.json
+ create mode 100644 tests/fixtures/ts-versions/no-target/package.json
+ create mode 100644 tests/fixtures/ts-versions/no-target/src/index.ts
+ create mode 100644 tests/fixtures/ts-versions/no-target/src/lib.ts
+ create mode 100644 tests/fixtures/ts-versions/no-target/src/script.ts
+ create mode 100644 tests/fixtures/ts-versions/no-target/tsconfig.json
+ create mode 100644 tests/fixtures/ts-versions/nothing-set/package.json
+ create mode 100644 tests/fixtures/ts-versions/nothing-set/src/index.ts
+ create mode 100644 tests/fixtures/ts-versions/nothing-set/src/lib.ts
+ create mode 100644 tests/fixtures/ts-versions/nothing-set/src/script.ts
+ create mode 100644 tests/fixtures/ts-versions/nothing-set/tsconfig.json
+ create mode 100644 tests/fixtures/ts-versions/strict-false/package.json
+ create mode 100644 tests/fixtures/ts-versions/strict-false/src/index.ts
+ create mode 100644 tests/fixtures/ts-versions/strict-false/src/lib.ts
+ create mode 100644 tests/fixtures/ts-versions/strict-false/src/script.ts
+ create mode 100644 tests/fixtures/ts-versions/strict-false/tsconfig.json
+ create mode 100644 tests/fixtures/ts-versions/target-es2025/package.json
+ create mode 100644 tests/fixtures/ts-versions/target-es2025/src/index.ts
+ create mode 100644 tests/fixtures/ts-versions/target-es2025/src/lib.ts
+ create mode 100644 tests/fixtures/ts-versions/target-es2025/src/script.ts
+ create mode 100644 tests/fixtures/ts-versions/target-es2025/tsconfig.json
+ create mode 100644 tests/fixtures/ts-versions/target-es2026/package.json
+ create mode 100644 tests/fixtures/ts-versions/target-es2026/src/index.ts
+ create mode 100644 tests/fixtures/ts-versions/target-es2026/src/lib.ts
+ create mode 100644 tests/fixtures/ts-versions/target-es2026/src/script.ts
+ create mode 100644 tests/fixtures/ts-versions/target-es2026/tsconfig.json
+
+diff --git a/harness/build-parity.sh b/harness/build-parity.sh
+index 1c1ee66..ce7a3e9 100755
+--- a/harness/build-parity.sh
++++ b/harness/build-parity.sh
+@@ -9,7 +9,10 @@
+ # version below, installed with npm into the work folder.
+ set -euo pipefail
+ 
+-TYPESCRIPT_VERSION=5.9.3
++TYPESCRIPT_VERSION=${TYPESCRIPT_VERSION:-5.9.3}
++# TypeScript 7's package has no JavaScript compiler API, so the syntax trees are read
++# with a 6.x parser installed beside it.
++PARSER_VERSION=6.0.3
+ 
+ kite=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+ shift
+@@ -24,6 +27,13 @@ fi
+ if [ "$(node -e 'try { console.log(require(process.argv[1]).version) } catch { console.log("") }' "$work/node_modules/typescript/package.json")" != "$TYPESCRIPT_VERSION" ]; then
+   (cd "$work" && npm install --no-save --no-audit --no-fund --loglevel=error "typescript@$TYPESCRIPT_VERSION" >/dev/null)
+ fi
++parser=$work
++if [ "${TYPESCRIPT_VERSION%%.*}" -ge 7 ]; then
++  parser=$work/parser
++  if [ ! -f "$parser/node_modules/typescript/package.json" ]; then
++    mkdir -p "$parser" && (cd "$parser" && npm install --no-save --no-audit --no-fund --loglevel=error "typescript@$PARSER_VERSION" >/dev/null)
++  fi
++fi
+ 
+ # The comparison must tell equal code from different code, or it proves nothing.
+ check=$work/self-check
+@@ -31,7 +41,7 @@ same() {
+   rm -rf "$check" && mkdir -p "$check/a" "$check/b"
+   printf '%s\n' "$1" > "$check/a/x.js"
+   printf '%s\n' "$2" > "$check/b/x.js"
+-  (cd "$work" && node "$here/ast-diff.mjs" "$check/a" "$check/b" >/dev/null)
++  (cd "$parser" && node "$here/ast-diff.mjs" "$check/a" "$check/b" >/dev/null)
+ }
+ equal() { same "$1" "$2" || { echo "ast-diff rejects equal code: $1 | $2" >&2; exit 1; }; }
+ differ() { if same "$1" "$2"; then echo "ast-diff misses a difference: $1 | $2" >&2; exit 1; fi; }
+@@ -61,7 +71,7 @@ for fixture in "$@"; do
+   # tsc type-checks too, so a fixture that is not valid TypeScript fails here.
+   (cd "$work/$name-tsc" && "$work/node_modules/.bin/tsc" -p .)
+   (cd "$work/$name-kite" && "$kite" --quiet build)
+-  if ! (cd "$work" && node "$here/ast-diff.mjs" "$name-tsc/dist" "$name-kite/dist"); then
++  if ! (cd "$parser" && node "$here/ast-diff.mjs" "$work/$name-tsc/dist" "$work/$name-kite/dist"); then
+     failed=1
+   fi
+   # Both must write the same files, and their maps must name the same output and source.
+diff --git a/harness/matrix/fixtures.mjs b/harness/matrix/fixtures.mjs
+new file mode 100644
+index 0000000..ab54a67
+--- /dev/null
++++ b/harness/matrix/fixtures.mjs
+@@ -0,0 +1,59 @@
++// Builds fixture projects with one tsc and with kite build and compares them like
++// build-parity.sh does, but reports instead of stopping: tsc's errors (tsc still emits),
++// kite's refusal, the file lists and the syntax trees.
++//
++//   node harness/matrix/fixtures.mjs --tsc <tsc-bin> --kite <kite-bin> --parser <dir> --work <dir>
++//        [--ts-version 6.0.3] [--json out.json] <fixture-dir>...
++//
++// --ts-version writes node_modules/typescript/package.json with that version into kite's copy,
++// so a version-aware kite sees the same TypeScript the tsc run used.
++import { spawnSync } from "node:child_process";
++import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
++import { basename, dirname, join, resolve } from "node:path";
++import { fileURLToPath } from "node:url";
++
++const here = dirname(fileURLToPath(import.meta.url));
++const args = process.argv.slice(2);
++const opt = {};
++const fixtures = [];
++for (let i = 0; i < args.length; i++) {
++  if (args[i].startsWith("--")) opt[args[i].slice(2)] = args[++i];
++  else fixtures.push(resolve(args[i]));
++}
++const work = resolve(opt.work);
++const list = (dir) => (existsSync(dir) ? readdirSync(dir, { recursive: true }).map(String).filter((f) => !f.endsWith("/") && /\.[a-z]+$/.test(f)).sort() : []);
++const rows = [];
++let bad = 0;
++for (const fixture of fixtures) {
++  const name = basename(fixture);
++  const row = { name };
++  for (const tool of ["tsc", "kite"]) {
++    const dir = join(work, `${name}-${tool}`);
++    rmSync(dir, { recursive: true, force: true });
++    cpSync(fixture, dir, { recursive: true });
++    rmSync(join(dir, "dist"), { recursive: true, force: true });
++    if (tool === "kite" && opt["ts-version"]) {
++      mkdirSync(join(dir, "node_modules/typescript"), { recursive: true });
++      writeFileSync(join(dir, "node_modules/typescript/package.json"), JSON.stringify({ name: "typescript", version: opt["ts-version"] }));
++    }
++  }
++  const t = spawnSync(resolve(opt.tsc), ["-p", "."], { cwd: join(work, `${name}-tsc`), encoding: "utf8" });
++  row.tscErrors = [...new Set((t.stdout + t.stderr).match(/error TS\d+/g) ?? [])].map((e) => e.slice(6));
++  const k = spawnSync(resolve(opt.kite), ["--quiet", "build"], { cwd: join(work, `${name}-kite`), encoding: "utf8" });
++  if (k.status !== 0) {
++    row.kite = "refused: " + (k.stderr + k.stdout).trim().split("\n")[0].replace(/^.*?tsconfig\.json: /, "").slice(0, 200);
++  } else {
++    row.kite = "built";
++    const a = list(join(work, `${name}-tsc/dist`)), b = list(join(work, `${name}-kite/dist`));
++    row.filesSame = JSON.stringify(a) === JSON.stringify(b);
++    if (!row.filesSame) row.files = { tsc: a, kite: b };
++    const d = spawnSync("node", [join(here, "..", "ast-diff.mjs"), join(work, `${name}-tsc/dist`), join(work, `${name}-kite/dist`)], { cwd: resolve(opt.parser), encoding: "utf8" });
++    row.ast = d.stdout.trim().split("\n").slice(0, 7).join(" | ").slice(0, 600);
++    row.astSame = d.status === 0;
++    if (!row.filesSame || !row.astSame) bad++;
++  }
++  rows.push(row);
++  console.log(`${name}: tsc errors [${row.tscErrors.join(",")}]  kite ${row.kite}${row.kite === "built" ? `  files ${row.filesSame ? "same" : "DIFFER " + JSON.stringify(row.files)}  ast: ${row.ast}` : ""}`);
++}
++if (opt.json) writeFileSync(opt.json, JSON.stringify(rows, null, 1));
++process.exit(bad ? 1 : 0);
+diff --git a/harness/matrix/run.mjs b/harness/matrix/run.mjs
+index 6cd814a..22185fe 100644
+--- a/harness/matrix/run.mjs
++++ b/harness/matrix/run.mjs
+@@ -42,6 +42,10 @@ for (const module of modules) {
+       cpSync(srcDir, join(dir, "src"), { recursive: true });
+       writeFileSync(join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions, include: ["src"] }, null, 2));
+       writeFileSync(join(dir, "package.json"), JSON.stringify({ type: "module" }));
++      if (tool === "kite" && arg("ts-version")) {
++        mkdirSync(join(dir, "node_modules/typescript"), { recursive: true });
++        writeFileSync(join(dir, "node_modules/typescript/package.json"), JSON.stringify({ name: "typescript", version: arg("ts-version") }));
++      }
+     }
+     const t = spawnSync(tsc, ["-p", "."], { cwd: join(base, "tsc"), encoding: "utf8" });
+     const errors = {};
+diff --git a/src/build.rs b/src/build.rs
+index 4a0b16a..e90dbf2 100644
+--- a/src/build.rs
++++ b/src/build.rs
+@@ -322,10 +322,23 @@ pub fn build(options: &BuildOptions) -> Result<u8, String> {
+     let compiled = compile_all(&project, options.jobs)?;
+ 
+     let sources: Vec<PathBuf> = compiled.keys().cloned().collect();
+-    let root_dir = match (&project.root_dir, sources.is_empty()) {
+-        (Some(set), _) => set.clone(),
+-        (None, true) => project.out_dir.clone(),
+-        (None, false) => common_dir(&sources),
++    let root_dir = match (&project.root_dir, sources.is_empty(), project.root_default) {
++        (Some(set), _, _) => set.clone(),
++        (None, true, _) => project.out_dir.clone(),
++        (None, false, tsconfig::RootDefault::CommonDir) => common_dir(&sources),
++        (None, false, tsconfig::RootDefault::ConfigDir) => project.config_dir.clone(),
++        (None, false, tsconfig::RootDefault::Unknown) => {
++            let common = common_dir(&sources);
++            if common != project.config_dir {
++                return Err(format!(
++                    "rootDir is not set, and tsc 5 lays the output out from {} but tsc 6+ from {}; \
++                     set rootDir or install typescript in the project",
++                    common.display(),
++                    project.config_dir.display()
++                ));
++            }
++            common
++        }
+     };
+     let mut files = Vec::with_capacity(compiled.len());
+     for (source, result) in compiled {
+@@ -479,6 +492,8 @@ mod tests {
+                 ("src/unused.ts", "export const unused = 1;\n"),
+                 ("lib/mapped.ts", "export const m = 1;\n"),
+                 ("lib/by-base-url.ts", "export const b = 1;\n"),
++                // tsc 5's rules: baseUrl is followed and rootDir is the folder the sources share.
++                ("node_modules/typescript/package.json", "{ \"version\": \"5.9.3\" }"),
+             ],
+         );
+         assert_eq!(run(&dir, None), Ok(0));
+diff --git a/src/transpile.rs b/src/transpile.rs
+index 141b7b3..3f6d5d4 100644
+--- a/src/transpile.rs
++++ b/src/transpile.rs
+@@ -46,6 +46,9 @@ pub struct Options {
+     /// `alwaysStrict`, which `strict` turns on: a file that is not a module starts with
+     /// `"use strict"`.
+     pub always_strict: bool,
++    /// No TypeScript is installed and the supported versions disagree on `alwaysStrict`: a
++    /// script, which needs the answer, is refused.
++    pub strict_unknown: bool,
+     /// Every file is a module whatever it contains: `moduleDetection` is `force`, or it
+     /// is `auto` and the file is an ES module by its package and extension.
+     pub force_module: bool,
+@@ -584,6 +587,12 @@ pub fn transpile(path: &Path, source: &str, options: Options) -> Result<Output,
+         // A module with nothing left to import or export stays a module.
+         code.push_str("export {};\n");
+     }
++    if !is_module && options.strict_unknown && !strict_already {
++        return Err(format!(
++            "{shown}: a script (no import or export), which tsc 5 and tsc 6+ start differently because \
++             their alwaysStrict defaults differ; set alwaysStrict or install typescript in the project"
++        ));
++    }
+     if !is_module && options.always_strict && !strict_already {
+         // A script is put in strict mode, after a hashbang line if there is one.
+         let at = if hashbang {
+@@ -622,6 +631,7 @@ mod tests {
+         verbatim_module_syntax: true,
+         esnext: false,
+         always_strict: true,
++        strict_unknown: false,
+         force_module: false,
+         remove_comments: false,
+         source_maps: SourceMaps::None,
+diff --git a/src/tsconfig.rs b/src/tsconfig.rs
+index 9ab751c..002e487 100644
+--- a/src/tsconfig.rs
++++ b/src/tsconfig.rs
+@@ -10,11 +10,64 @@ use serde_json::{Map, Value};
+ 
+ use crate::transpile::{Options, SourceMaps};
+ 
++/// The TypeScript whose defaults decide what an unset option means.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum TsVersion {
++    /// 5.x: `target` ES5, `alwaysStrict` follows `strict` (false), `rootDir` the folder the sources share.
++    V5,
++    /// 6.x: `target` ES2025, `alwaysStrict` true unless set false, `rootDir` the config's folder.
++    V6,
++    /// 7.x: as 6, but `alwaysStrict: false` and `baseUrl` are removed (ignored, with an error).
++    /// The minor version decides whether ES2026 is a known target (7.1).
++    V7 { minor: u32 },
++}
++
++/// The `typescript` installed for the project: the nearest `node_modules/typescript` at or
++/// above the config's folder, where `npx tsc` would find it. `None` when there is none.
++pub fn installed_typescript(config_dir: &Path) -> Result<Option<(TsVersion, String)>, String> {
++    for dir in config_dir.ancestors() {
++        let manifest = dir.join("node_modules/typescript/package.json");
++        let Ok(text) = fs::read_to_string(&manifest) else { continue };
++        let version = serde_json::from_str::<Value>(&text)
++            .ok()
++            .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_string))
++            .ok_or_else(|| format!("{}: no version", manifest.display()))?;
++        let mut parts = version.split(['.', '-']).map(|p| p.parse::<u32>().ok());
++        let (major, minor) = (parts.next().flatten(), parts.next().flatten().unwrap_or(0));
++        let known = match major {
++            Some(5) => TsVersion::V5,
++            Some(6) => TsVersion::V6,
++            Some(7) => TsVersion::V7 { minor },
++            _ => {
++                return Err(format!(
++                    "{}: kite build has been checked against TypeScript 5, 6 and 7, not {version}; use tsc for this project",
++                    manifest.display()
++                ));
++            }
++        };
++        return Ok(Some((known, version)));
++    }
++    Ok(None)
++}
++
++/// How the output layout is rooted when `rootDir` is not set.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum RootDefault {
++    /// The folder the compiled sources share (TypeScript 5).
++    CommonDir,
++    /// The config's folder (TypeScript 6 and 7, and `composite` in 5).
++    ConfigDir,
++    /// No TypeScript is installed and the two disagree unless the sources share the config's folder.
++    Unknown,
++}
++
+ /// A project ready to compile.
+ #[derive(Debug)]
+ pub struct Project {
+-    /// `rootDir`, when the config sets it. Otherwise tsc uses the folder the sources share.
++    /// `rootDir`, when the config sets it. Otherwise see `root_default`.
+     pub root_dir: Option<PathBuf>,
++    pub root_default: RootDefault,
++    pub config_dir: PathBuf,
+     pub out_dir: PathBuf,
+     pub options: Options,
+     /// `module` is a Node mode, where a file's package decides whether it is an ES module.
+@@ -444,11 +497,36 @@ pub fn load_project(config: &Path, skip_declarations: bool) -> Result<Project, S
+     if text("newLine").is_some_and(|v| v != "lf") {
+         return Err(refuse("only newLine \"lf\" is supported"));
+     }
+-    let target = text("target").unwrap_or_else(|| "es5".to_string());
+-    if !["es2022", "es2023", "es2024", "esnext"].contains(&target.as_str()) {
+-        return Err(refuse(
+-            "kite build lowers no syntax, so compilerOptions.target must be ES2022, ES2023, ES2024 or ESNext",
+-        ));
++    let versions: Vec<TsVersion> = match installed_typescript(&config_dir)? {
++        Some((version, _)) => vec![version],
++        // Without an installed TypeScript an option whose meaning moved between majors must be
++        // set explicitly: only what every supported tsc agrees on is built.
++        None => vec![TsVersion::V5, TsVersion::V6, TsVersion::V7 { minor: 1 }],
++    };
++    let unknown = versions.len() > 1;
++    let no_typescript = "the project has no node_modules/typescript, and tsc 5, 6 and 7 read this differently";
++    let target = match text("target") {
++        Some(target) => target,
++        None if unknown => return Err(refuse(&format!("compilerOptions.target is not set and {no_typescript}"))),
++        None => match versions[0] {
++            TsVersion::V5 => "es5".to_string(),
++            TsVersion::V6 | TsVersion::V7 { minor: 0 } => "es2025".to_string(),
++            TsVersion::V7 { .. } => "es2026".to_string(),
++        },
++    };
++    let mut accepted = vec!["es2022", "es2023", "es2024", "esnext"];
++    if !unknown {
++        match versions[0] {
++            TsVersion::V5 => {}
++            TsVersion::V6 | TsVersion::V7 { minor: 0 } => accepted.push("es2025"),
++            TsVersion::V7 { .. } => accepted.extend(["es2025", "es2026"]),
++        }
++    }
++    if !accepted.contains(&target.as_str()) {
++        return Err(refuse(&format!(
++            "kite build lowers no syntax, so compilerOptions.target must be one of {} for this TypeScript",
++            accepted.join(", ")
++        )));
+     }
+     let module = text("module").unwrap_or_else(|| "es2015".to_string());
+     let node_modules_format = ["node16", "node18", "node20", "nodenext"].contains(&module.as_str());
+@@ -473,12 +551,17 @@ pub fn load_project(config: &Path, skip_declarations: bool) -> Result<Project, S
+         (false, false) => SourceMaps::None,
+     };
+ 
+-    // `strict` turns alwaysStrict on unless it is set itself.
+-    let always_strict = raw
+-        .options
+-        .get("alwaysStrict")
+-        .and_then(Value::as_bool)
+-        .unwrap_or_else(|| flag("strict"));
++    // 5: `strict` turns alwaysStrict on unless it is set itself. 6: on unless set false
++    // (deprecated). 7: always on (`alwaysStrict: false` is an error and ignored).
++    let set_strict = raw.options.get("alwaysStrict").and_then(Value::as_bool);
++    let strict_for = |version: TsVersion| match version {
++        TsVersion::V5 => set_strict.unwrap_or_else(|| flag("strict")),
++        TsVersion::V6 => set_strict.unwrap_or(true),
++        TsVersion::V7 { .. } => true,
++    };
++    let always_strict = strict_for(versions[0]);
++    // When the versions disagree, a file that needs the answer (a script) is refused.
++    let strict_unknown = versions.iter().any(|v| strict_for(*v) != always_strict);
+     let detection = text("moduleDetection").unwrap_or_else(|| "auto".to_string());
+     if !["auto", "legacy", "force"].contains(&detection.as_str()) {
+         return Err(format!("{shown}: unknown moduleDetection {detection:?}"));
+@@ -489,7 +572,13 @@ pub fn load_project(config: &Path, skip_declarations: bool) -> Result<Project, S
+ 
+     let out_dir =
+         dir_of("outDir").ok_or_else(|| format!("{shown}: compilerOptions.outDir must be set for kite build"))?;
+-    let base_url = dir_of("baseUrl");
++    let base_url = match (dir_of("baseUrl"), versions.as_slice()) {
++        (Some(_), [TsVersion::V7 { .. }]) => None,
++        (Some(_), _) if unknown => {
++            return Err(refuse(&format!("baseUrl is set and {no_typescript} (7 removed it)")));
++        }
++        (url, _) => url,
++    };
+     let mut paths = Vec::new();
+     if let Some(Value::Object(map)) = raw.options.get("paths") {
+         let base = base_url.clone().unwrap_or_else(|| defined_in("paths"));
+@@ -515,15 +604,24 @@ pub fn load_project(config: &Path, skip_declarations: bool) -> Result<Project, S
+             "{shown}: no TypeScript files match this project's files and include"
+         ));
+     }
+-    // A composite project's sources are laid out from the config's folder unless it says otherwise.
++    // A composite project's sources are laid out from the config's folder unless it says otherwise,
++    // and since TypeScript 6 every project's are.
+     let root_dir = dir_of("rootDir").or_else(|| flag("composite").then(|| config_dir.clone()));
++    let root_default = match versions.as_slice() {
++        [TsVersion::V5] => RootDefault::CommonDir,
++        [_] => RootDefault::ConfigDir,
++        _ => RootDefault::Unknown,
++    };
+     Ok(Project {
+         root_dir,
++        root_default,
++        config_dir: config_dir.clone(),
+         out_dir,
+         options: Options {
+             verbatim_module_syntax: verbatim,
+             esnext: target == "esnext",
+             always_strict,
++            strict_unknown,
+             force_module,
+             remove_comments: flag("removeComments"),
+             source_maps,
+@@ -725,6 +823,35 @@ mod tests {
+         assert_eq!(app.paths, [("@/*".to_string(), vec![t.0.join("app/src/*")])]);
+     }
+ 
++    #[test]
++    fn unset_options_mean_what_the_installed_typescript_says() {
++        let t = Temp::new("versions");
++        t.write("src/a.ts", "export {};\n");
++        let load = |version: &str, options: &str| {
++            t.write("node_modules/typescript/package.json", &format!("{{ \"version\": \"{version}\" }}"));
++            t.write("tsconfig.json", &format!("{{ \"compilerOptions\": {{ \"isolatedModules\": true, \"outDir\": \"dist\"{options} }} }}"));
++            load_project(&t.0.join("tsconfig.json"), false)
++        };
++        // 5: no target means ES5; 6 and 7: ES2025 (7.1: ES2026), which lowers nothing kite accepts.
++        assert!(load("5.9.3", "").unwrap_err().contains("target"));
++        let six = load("6.0.3", "").unwrap();
++        assert!(six.options.always_strict && !six.options.strict_unknown);
++        assert_eq!(six.root_default, RootDefault::ConfigDir);
++        assert!(load("6.0.3", ", \"target\": \"es2026\"").is_err());
++        assert!(load("7.1.1-rc", ", \"target\": \"es2026\"").is_ok());
++        assert!(load("7.0.2", ", \"target\": \"es2026\"").is_err());
++        // alwaysStrict: false still counts in 6 and is ignored by 7.
++        assert!(!load("6.0.3", ", \"alwaysStrict\": false").unwrap().options.always_strict);
++        assert!(load("7.0.2", ", \"alwaysStrict\": false").unwrap().options.always_strict);
++        let five = load("5.9.3", ", \"target\": \"es2022\"").unwrap();
++        assert!(!five.options.always_strict);
++        assert_eq!(five.root_default, RootDefault::CommonDir);
++        // baseUrl: followed by 5 and 6, gone in 7.
++        assert!(load("6.0.3", ", \"baseUrl\": \".\"").unwrap().base_url.is_some());
++        assert!(load("7.0.2", ", \"baseUrl\": \".\"").unwrap().base_url.is_none());
++        assert!(load("8.0.0", "").unwrap_err().contains("checked against"));
++    }
++
+     #[test]
+     fn what_cannot_be_reproduced_is_refused() {
+         let t = Temp::new("refuse");
+@@ -740,9 +867,11 @@ mod tests {
+         for (options, expected) in [
+             (
+                 "\"module\": \"esnext\", \"isolatedModules\": true, \"rootDir\": \"src\", \"outDir\": \"dist\"",
+-                "target must be",
++                "target is not set",
+             ),
+             (&ok.replace("es2022", "es2020"), "target must be"),
++            (&ok.replace("es2022", "es2025"), "target must be"),
++            (&format!("{ok}, \"baseUrl\": \".\""), "baseUrl"),
+             (&ok.replace("esnext", "commonjs"), "ES modules only"),
+             (&ok.replace("esnext", "preserve"), "Preserve"),
+             (
+diff --git a/tests/fixtures/ts-versions/always-strict-false-ignore/package.json b/tests/fixtures/ts-versions/always-strict-false-ignore/package.json
+new file mode 100644
+index 0000000..5ffd980
+--- /dev/null
++++ b/tests/fixtures/ts-versions/always-strict-false-ignore/package.json
+@@ -0,0 +1 @@
++{ "type": "module" }
+diff --git a/tests/fixtures/ts-versions/always-strict-false-ignore/src/index.ts b/tests/fixtures/ts-versions/always-strict-false-ignore/src/index.ts
+new file mode 100644
+index 0000000..42c1e82
+--- /dev/null
++++ b/tests/fixtures/ts-versions/always-strict-false-ignore/src/index.ts
+@@ -0,0 +1,2 @@
++export const a: number = 1;
++export * as lib from "./lib.js";
+diff --git a/tests/fixtures/ts-versions/always-strict-false-ignore/src/lib.ts b/tests/fixtures/ts-versions/always-strict-false-ignore/src/lib.ts
+new file mode 100644
+index 0000000..d0b2be3
+--- /dev/null
++++ b/tests/fixtures/ts-versions/always-strict-false-ignore/src/lib.ts
+@@ -0,0 +1 @@
++export const l = 1;
+diff --git a/tests/fixtures/ts-versions/always-strict-false-ignore/src/script.ts b/tests/fixtures/ts-versions/always-strict-false-ignore/src/script.ts
+new file mode 100644
+index 0000000..5381f17
+--- /dev/null
++++ b/tests/fixtures/ts-versions/always-strict-false-ignore/src/script.ts
+@@ -0,0 +1,2 @@
++const s: string = "script";
++console.log(s);
+diff --git a/tests/fixtures/ts-versions/always-strict-false-ignore/tsconfig.json b/tests/fixtures/ts-versions/always-strict-false-ignore/tsconfig.json
+new file mode 100644
+index 0000000..9713216
+--- /dev/null
++++ b/tests/fixtures/ts-versions/always-strict-false-ignore/tsconfig.json
+@@ -0,0 +1 @@
++{ "compilerOptions": { "target": "es2022", "module": "esnext", "isolatedModules": true, "strict": true, "alwaysStrict": false, "ignoreDeprecations": "6.0", "rootDir": "src", "outDir": "dist" }, "include": ["src"] }
+diff --git a/tests/fixtures/ts-versions/always-strict-false/package.json b/tests/fixtures/ts-versions/always-strict-false/package.json
+new file mode 100644
+index 0000000..5ffd980
+--- /dev/null
++++ b/tests/fixtures/ts-versions/always-strict-false/package.json
+@@ -0,0 +1 @@
++{ "type": "module" }
+diff --git a/tests/fixtures/ts-versions/always-strict-false/src/index.ts b/tests/fixtures/ts-versions/always-strict-false/src/index.ts
+new file mode 100644
+index 0000000..42c1e82
+--- /dev/null
++++ b/tests/fixtures/ts-versions/always-strict-false/src/index.ts
+@@ -0,0 +1,2 @@
++export const a: number = 1;
++export * as lib from "./lib.js";
+diff --git a/tests/fixtures/ts-versions/always-strict-false/src/lib.ts b/tests/fixtures/ts-versions/always-strict-false/src/lib.ts
+new file mode 100644
+index 0000000..d0b2be3
+--- /dev/null
++++ b/tests/fixtures/ts-versions/always-strict-false/src/lib.ts
+@@ -0,0 +1 @@
++export const l = 1;
+diff --git a/tests/fixtures/ts-versions/always-strict-false/src/script.ts b/tests/fixtures/ts-versions/always-strict-false/src/script.ts
+new file mode 100644
+index 0000000..5381f17
+--- /dev/null
++++ b/tests/fixtures/ts-versions/always-strict-false/src/script.ts
+@@ -0,0 +1,2 @@
++const s: string = "script";
++console.log(s);
+diff --git a/tests/fixtures/ts-versions/always-strict-false/tsconfig.json b/tests/fixtures/ts-versions/always-strict-false/tsconfig.json
+new file mode 100644
+index 0000000..df64ec9
+--- /dev/null
++++ b/tests/fixtures/ts-versions/always-strict-false/tsconfig.json
+@@ -0,0 +1 @@
++{ "compilerOptions": { "target": "es2022", "module": "esnext", "isolatedModules": true, "strict": true, "alwaysStrict": false, "rootDir": "src", "outDir": "dist" }, "include": ["src"] }
+diff --git a/tests/fixtures/ts-versions/base-url-ignore/lib/x.ts b/tests/fixtures/ts-versions/base-url-ignore/lib/x.ts
+new file mode 100644
+index 0000000..ad1d380
+--- /dev/null
++++ b/tests/fixtures/ts-versions/base-url-ignore/lib/x.ts
+@@ -0,0 +1 @@
++export const x = 1;
+diff --git a/tests/fixtures/ts-versions/base-url-ignore/package.json b/tests/fixtures/ts-versions/base-url-ignore/package.json
+new file mode 100644
+index 0000000..5ffd980
+--- /dev/null
++++ b/tests/fixtures/ts-versions/base-url-ignore/package.json
+@@ -0,0 +1 @@
++{ "type": "module" }
+diff --git a/tests/fixtures/ts-versions/base-url-ignore/src/index.ts b/tests/fixtures/ts-versions/base-url-ignore/src/index.ts
+new file mode 100644
+index 0000000..f4678d8
+--- /dev/null
++++ b/tests/fixtures/ts-versions/base-url-ignore/src/index.ts
+@@ -0,0 +1,2 @@
++import { x } from "lib/x.js";
++export const a = x;
+diff --git a/tests/fixtures/ts-versions/base-url-ignore/tsconfig.json b/tests/fixtures/ts-versions/base-url-ignore/tsconfig.json
+new file mode 100644
+index 0000000..72a89f2
+--- /dev/null
++++ b/tests/fixtures/ts-versions/base-url-ignore/tsconfig.json
+@@ -0,0 +1 @@
++{ "compilerOptions": { "target": "es2022", "module": "esnext", "moduleResolution": "bundler", "isolatedModules": true, "strict": true, "baseUrl": ".", "ignoreDeprecations": "6.0", "outDir": "dist" }, "files": ["src/index.ts"] }
+diff --git a/tests/fixtures/ts-versions/base-url/lib/x.ts b/tests/fixtures/ts-versions/base-url/lib/x.ts
+new file mode 100644
+index 0000000..ad1d380
+--- /dev/null
++++ b/tests/fixtures/ts-versions/base-url/lib/x.ts
+@@ -0,0 +1 @@
++export const x = 1;
+diff --git a/tests/fixtures/ts-versions/base-url/package.json b/tests/fixtures/ts-versions/base-url/package.json
+new file mode 100644
+index 0000000..5ffd980
+--- /dev/null
++++ b/tests/fixtures/ts-versions/base-url/package.json
+@@ -0,0 +1 @@
++{ "type": "module" }
+diff --git a/tests/fixtures/ts-versions/base-url/src/index.ts b/tests/fixtures/ts-versions/base-url/src/index.ts
+new file mode 100644
+index 0000000..f4678d8
+--- /dev/null
++++ b/tests/fixtures/ts-versions/base-url/src/index.ts
+@@ -0,0 +1,2 @@
++import { x } from "lib/x.js";
++export const a = x;
+diff --git a/tests/fixtures/ts-versions/base-url/tsconfig.json b/tests/fixtures/ts-versions/base-url/tsconfig.json
+new file mode 100644
+index 0000000..0744e6f
+--- /dev/null
++++ b/tests/fixtures/ts-versions/base-url/tsconfig.json
+@@ -0,0 +1 @@
++{ "compilerOptions": { "target": "es2022", "module": "esnext", "moduleResolution": "bundler", "isolatedModules": true, "strict": true, "baseUrl": ".", "outDir": "dist" }, "files": ["src/index.ts"] }
+diff --git a/tests/fixtures/ts-versions/module-node16/package.json b/tests/fixtures/ts-versions/module-node16/package.json
+new file mode 100644
+index 0000000..5ffd980
+--- /dev/null
++++ b/tests/fixtures/ts-versions/module-node16/package.json
+@@ -0,0 +1 @@
++{ "type": "module" }
+diff --git a/tests/fixtures/ts-versions/module-node16/src/index.ts b/tests/fixtures/ts-versions/module-node16/src/index.ts
+new file mode 100644
+index 0000000..42c1e82
+--- /dev/null
++++ b/tests/fixtures/ts-versions/module-node16/src/index.ts
+@@ -0,0 +1,2 @@
++export const a: number = 1;
++export * as lib from "./lib.js";
+diff --git a/tests/fixtures/ts-versions/module-node16/src/lib.ts b/tests/fixtures/ts-versions/module-node16/src/lib.ts
+new file mode 100644
+index 0000000..d0b2be3
+--- /dev/null
++++ b/tests/fixtures/ts-versions/module-node16/src/lib.ts
+@@ -0,0 +1 @@
++export const l = 1;
+diff --git a/tests/fixtures/ts-versions/module-node16/src/script.ts b/tests/fixtures/ts-versions/module-node16/src/script.ts
+new file mode 100644
+index 0000000..5381f17
+--- /dev/null
++++ b/tests/fixtures/ts-versions/module-node16/src/script.ts
+@@ -0,0 +1,2 @@
++const s: string = "script";
++console.log(s);
+diff --git a/tests/fixtures/ts-versions/module-node16/tsconfig.json b/tests/fixtures/ts-versions/module-node16/tsconfig.json
+new file mode 100644
+index 0000000..b4e7b99
+--- /dev/null
++++ b/tests/fixtures/ts-versions/module-node16/tsconfig.json
+@@ -0,0 +1 @@
++{ "compilerOptions": { "target": "es2022", "module": "node16", "isolatedModules": true, "rootDir": "src", "outDir": "dist" }, "include": ["src"] }
+diff --git a/tests/fixtures/ts-versions/no-module/package.json b/tests/fixtures/ts-versions/no-module/package.json
+new file mode 100644
+index 0000000..5ffd980
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-module/package.json
+@@ -0,0 +1 @@
++{ "type": "module" }
+diff --git a/tests/fixtures/ts-versions/no-module/src/index.ts b/tests/fixtures/ts-versions/no-module/src/index.ts
+new file mode 100644
+index 0000000..42c1e82
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-module/src/index.ts
+@@ -0,0 +1,2 @@
++export const a: number = 1;
++export * as lib from "./lib.js";
+diff --git a/tests/fixtures/ts-versions/no-module/src/lib.ts b/tests/fixtures/ts-versions/no-module/src/lib.ts
+new file mode 100644
+index 0000000..d0b2be3
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-module/src/lib.ts
+@@ -0,0 +1 @@
++export const l = 1;
+diff --git a/tests/fixtures/ts-versions/no-module/src/script.ts b/tests/fixtures/ts-versions/no-module/src/script.ts
+new file mode 100644
+index 0000000..5381f17
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-module/src/script.ts
+@@ -0,0 +1,2 @@
++const s: string = "script";
++console.log(s);
+diff --git a/tests/fixtures/ts-versions/no-module/tsconfig.json b/tests/fixtures/ts-versions/no-module/tsconfig.json
+new file mode 100644
+index 0000000..0cc4b06
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-module/tsconfig.json
+@@ -0,0 +1 @@
++{ "compilerOptions": { "target": "es2022", "isolatedModules": true, "strict": true, "rootDir": "src", "outDir": "dist" }, "include": ["src"] }
+diff --git a/tests/fixtures/ts-versions/no-rootdir-sourcemap/package.json b/tests/fixtures/ts-versions/no-rootdir-sourcemap/package.json
+new file mode 100644
+index 0000000..5ffd980
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-rootdir-sourcemap/package.json
+@@ -0,0 +1 @@
++{ "type": "module" }
+diff --git a/tests/fixtures/ts-versions/no-rootdir-sourcemap/src/index.ts b/tests/fixtures/ts-versions/no-rootdir-sourcemap/src/index.ts
+new file mode 100644
+index 0000000..42c1e82
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-rootdir-sourcemap/src/index.ts
+@@ -0,0 +1,2 @@
++export const a: number = 1;
++export * as lib from "./lib.js";
+diff --git a/tests/fixtures/ts-versions/no-rootdir-sourcemap/src/lib.ts b/tests/fixtures/ts-versions/no-rootdir-sourcemap/src/lib.ts
+new file mode 100644
+index 0000000..d0b2be3
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-rootdir-sourcemap/src/lib.ts
+@@ -0,0 +1 @@
++export const l = 1;
+diff --git a/tests/fixtures/ts-versions/no-rootdir-sourcemap/src/script.ts b/tests/fixtures/ts-versions/no-rootdir-sourcemap/src/script.ts
+new file mode 100644
+index 0000000..5381f17
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-rootdir-sourcemap/src/script.ts
+@@ -0,0 +1,2 @@
++const s: string = "script";
++console.log(s);
+diff --git a/tests/fixtures/ts-versions/no-rootdir-sourcemap/tsconfig.json b/tests/fixtures/ts-versions/no-rootdir-sourcemap/tsconfig.json
+new file mode 100644
+index 0000000..f98eed7
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-rootdir-sourcemap/tsconfig.json
+@@ -0,0 +1 @@
++{ "compilerOptions": { "target": "es2022", "module": "esnext", "isolatedModules": true, "strict": true, "outDir": "dist", "sourceMap": true }, "include": ["src"] }
+diff --git a/tests/fixtures/ts-versions/no-rootdir/package.json b/tests/fixtures/ts-versions/no-rootdir/package.json
+new file mode 100644
+index 0000000..5ffd980
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-rootdir/package.json
+@@ -0,0 +1 @@
++{ "type": "module" }
+diff --git a/tests/fixtures/ts-versions/no-rootdir/src/index.ts b/tests/fixtures/ts-versions/no-rootdir/src/index.ts
+new file mode 100644
+index 0000000..42c1e82
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-rootdir/src/index.ts
+@@ -0,0 +1,2 @@
++export const a: number = 1;
++export * as lib from "./lib.js";
+diff --git a/tests/fixtures/ts-versions/no-rootdir/src/lib.ts b/tests/fixtures/ts-versions/no-rootdir/src/lib.ts
+new file mode 100644
+index 0000000..d0b2be3
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-rootdir/src/lib.ts
+@@ -0,0 +1 @@
++export const l = 1;
+diff --git a/tests/fixtures/ts-versions/no-rootdir/src/script.ts b/tests/fixtures/ts-versions/no-rootdir/src/script.ts
+new file mode 100644
+index 0000000..5381f17
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-rootdir/src/script.ts
+@@ -0,0 +1,2 @@
++const s: string = "script";
++console.log(s);
+diff --git a/tests/fixtures/ts-versions/no-rootdir/tsconfig.json b/tests/fixtures/ts-versions/no-rootdir/tsconfig.json
+new file mode 100644
+index 0000000..1e9e07a
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-rootdir/tsconfig.json
+@@ -0,0 +1 @@
++{ "compilerOptions": { "target": "es2022", "module": "esnext", "isolatedModules": true, "strict": true, "outDir": "dist" }, "include": ["src"] }
+diff --git a/tests/fixtures/ts-versions/no-strict/package.json b/tests/fixtures/ts-versions/no-strict/package.json
+new file mode 100644
+index 0000000..5ffd980
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-strict/package.json
+@@ -0,0 +1 @@
++{ "type": "module" }
+diff --git a/tests/fixtures/ts-versions/no-strict/src/index.ts b/tests/fixtures/ts-versions/no-strict/src/index.ts
+new file mode 100644
+index 0000000..42c1e82
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-strict/src/index.ts
+@@ -0,0 +1,2 @@
++export const a: number = 1;
++export * as lib from "./lib.js";
+diff --git a/tests/fixtures/ts-versions/no-strict/src/lib.ts b/tests/fixtures/ts-versions/no-strict/src/lib.ts
+new file mode 100644
+index 0000000..d0b2be3
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-strict/src/lib.ts
+@@ -0,0 +1 @@
++export const l = 1;
+diff --git a/tests/fixtures/ts-versions/no-strict/src/script.ts b/tests/fixtures/ts-versions/no-strict/src/script.ts
+new file mode 100644
+index 0000000..5381f17
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-strict/src/script.ts
+@@ -0,0 +1,2 @@
++const s: string = "script";
++console.log(s);
+diff --git a/tests/fixtures/ts-versions/no-strict/tsconfig.json b/tests/fixtures/ts-versions/no-strict/tsconfig.json
+new file mode 100644
+index 0000000..0dfdce1
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-strict/tsconfig.json
+@@ -0,0 +1 @@
++{ "compilerOptions": { "target": "es2022", "module": "esnext", "isolatedModules": true, "rootDir": "src", "outDir": "dist" }, "include": ["src"] }
+diff --git a/tests/fixtures/ts-versions/no-target/package.json b/tests/fixtures/ts-versions/no-target/package.json
+new file mode 100644
+index 0000000..5ffd980
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-target/package.json
+@@ -0,0 +1 @@
++{ "type": "module" }
+diff --git a/tests/fixtures/ts-versions/no-target/src/index.ts b/tests/fixtures/ts-versions/no-target/src/index.ts
+new file mode 100644
+index 0000000..42c1e82
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-target/src/index.ts
+@@ -0,0 +1,2 @@
++export const a: number = 1;
++export * as lib from "./lib.js";
+diff --git a/tests/fixtures/ts-versions/no-target/src/lib.ts b/tests/fixtures/ts-versions/no-target/src/lib.ts
+new file mode 100644
+index 0000000..d0b2be3
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-target/src/lib.ts
+@@ -0,0 +1 @@
++export const l = 1;
+diff --git a/tests/fixtures/ts-versions/no-target/src/script.ts b/tests/fixtures/ts-versions/no-target/src/script.ts
+new file mode 100644
+index 0000000..5381f17
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-target/src/script.ts
+@@ -0,0 +1,2 @@
++const s: string = "script";
++console.log(s);
+diff --git a/tests/fixtures/ts-versions/no-target/tsconfig.json b/tests/fixtures/ts-versions/no-target/tsconfig.json
+new file mode 100644
+index 0000000..dd7ee24
+--- /dev/null
++++ b/tests/fixtures/ts-versions/no-target/tsconfig.json
+@@ -0,0 +1 @@
++{ "compilerOptions": { "module": "esnext", "isolatedModules": true, "strict": true, "rootDir": "src", "outDir": "dist" }, "include": ["src"] }
+diff --git a/tests/fixtures/ts-versions/nothing-set/package.json b/tests/fixtures/ts-versions/nothing-set/package.json
+new file mode 100644
+index 0000000..5ffd980
+--- /dev/null
++++ b/tests/fixtures/ts-versions/nothing-set/package.json
+@@ -0,0 +1 @@
++{ "type": "module" }
+diff --git a/tests/fixtures/ts-versions/nothing-set/src/index.ts b/tests/fixtures/ts-versions/nothing-set/src/index.ts
+new file mode 100644
+index 0000000..42c1e82
+--- /dev/null
++++ b/tests/fixtures/ts-versions/nothing-set/src/index.ts
+@@ -0,0 +1,2 @@
++export const a: number = 1;
++export * as lib from "./lib.js";
+diff --git a/tests/fixtures/ts-versions/nothing-set/src/lib.ts b/tests/fixtures/ts-versions/nothing-set/src/lib.ts
+new file mode 100644
+index 0000000..d0b2be3
+--- /dev/null
++++ b/tests/fixtures/ts-versions/nothing-set/src/lib.ts
+@@ -0,0 +1 @@
++export const l = 1;
+diff --git a/tests/fixtures/ts-versions/nothing-set/src/script.ts b/tests/fixtures/ts-versions/nothing-set/src/script.ts
+new file mode 100644
+index 0000000..5381f17
+--- /dev/null
++++ b/tests/fixtures/ts-versions/nothing-set/src/script.ts
+@@ -0,0 +1,2 @@
++const s: string = "script";
++console.log(s);
+diff --git a/tests/fixtures/ts-versions/nothing-set/tsconfig.json b/tests/fixtures/ts-versions/nothing-set/tsconfig.json
+new file mode 100644
+index 0000000..3af4f05
+--- /dev/null
++++ b/tests/fixtures/ts-versions/nothing-set/tsconfig.json
+@@ -0,0 +1 @@
++{ "compilerOptions": { "isolatedModules": true, "outDir": "dist" }, "include": ["src"] }
+diff --git a/tests/fixtures/ts-versions/strict-false/package.json b/tests/fixtures/ts-versions/strict-false/package.json
+new file mode 100644
+index 0000000..5ffd980
+--- /dev/null
++++ b/tests/fixtures/ts-versions/strict-false/package.json
+@@ -0,0 +1 @@
++{ "type": "module" }
+diff --git a/tests/fixtures/ts-versions/strict-false/src/index.ts b/tests/fixtures/ts-versions/strict-false/src/index.ts
+new file mode 100644
+index 0000000..42c1e82
+--- /dev/null
++++ b/tests/fixtures/ts-versions/strict-false/src/index.ts
+@@ -0,0 +1,2 @@
++export const a: number = 1;
++export * as lib from "./lib.js";
+diff --git a/tests/fixtures/ts-versions/strict-false/src/lib.ts b/tests/fixtures/ts-versions/strict-false/src/lib.ts
+new file mode 100644
+index 0000000..d0b2be3
+--- /dev/null
++++ b/tests/fixtures/ts-versions/strict-false/src/lib.ts
+@@ -0,0 +1 @@
++export const l = 1;
+diff --git a/tests/fixtures/ts-versions/strict-false/src/script.ts b/tests/fixtures/ts-versions/strict-false/src/script.ts
+new file mode 100644
+index 0000000..5381f17
+--- /dev/null
++++ b/tests/fixtures/ts-versions/strict-false/src/script.ts
+@@ -0,0 +1,2 @@
++const s: string = "script";
++console.log(s);
+diff --git a/tests/fixtures/ts-versions/strict-false/tsconfig.json b/tests/fixtures/ts-versions/strict-false/tsconfig.json
+new file mode 100644
+index 0000000..b285959
+--- /dev/null
++++ b/tests/fixtures/ts-versions/strict-false/tsconfig.json
+@@ -0,0 +1 @@
++{ "compilerOptions": { "target": "es2022", "module": "esnext", "isolatedModules": true, "strict": false, "rootDir": "src", "outDir": "dist" }, "include": ["src"] }
+diff --git a/tests/fixtures/ts-versions/target-es2025/package.json b/tests/fixtures/ts-versions/target-es2025/package.json
+new file mode 100644
+index 0000000..5ffd980
+--- /dev/null
++++ b/tests/fixtures/ts-versions/target-es2025/package.json
+@@ -0,0 +1 @@
++{ "type": "module" }
+diff --git a/tests/fixtures/ts-versions/target-es2025/src/index.ts b/tests/fixtures/ts-versions/target-es2025/src/index.ts
+new file mode 100644
+index 0000000..42c1e82
+--- /dev/null
++++ b/tests/fixtures/ts-versions/target-es2025/src/index.ts
+@@ -0,0 +1,2 @@
++export const a: number = 1;
++export * as lib from "./lib.js";
+diff --git a/tests/fixtures/ts-versions/target-es2025/src/lib.ts b/tests/fixtures/ts-versions/target-es2025/src/lib.ts
+new file mode 100644
+index 0000000..d0b2be3
+--- /dev/null
++++ b/tests/fixtures/ts-versions/target-es2025/src/lib.ts
+@@ -0,0 +1 @@
++export const l = 1;
+diff --git a/tests/fixtures/ts-versions/target-es2025/src/script.ts b/tests/fixtures/ts-versions/target-es2025/src/script.ts
+new file mode 100644
+index 0000000..5381f17
+--- /dev/null
++++ b/tests/fixtures/ts-versions/target-es2025/src/script.ts
+@@ -0,0 +1,2 @@
++const s: string = "script";
++console.log(s);
+diff --git a/tests/fixtures/ts-versions/target-es2025/tsconfig.json b/tests/fixtures/ts-versions/target-es2025/tsconfig.json
+new file mode 100644
+index 0000000..d95199c
+--- /dev/null
++++ b/tests/fixtures/ts-versions/target-es2025/tsconfig.json
+@@ -0,0 +1 @@
++{ "compilerOptions": { "target": "es2025", "module": "esnext", "isolatedModules": true, "strict": true, "rootDir": "src", "outDir": "dist" }, "include": ["src"] }
+diff --git a/tests/fixtures/ts-versions/target-es2026/package.json b/tests/fixtures/ts-versions/target-es2026/package.json
+new file mode 100644
+index 0000000..5ffd980
+--- /dev/null
++++ b/tests/fixtures/ts-versions/target-es2026/package.json
+@@ -0,0 +1 @@
++{ "type": "module" }
+diff --git a/tests/fixtures/ts-versions/target-es2026/src/index.ts b/tests/fixtures/ts-versions/target-es2026/src/index.ts
+new file mode 100644
+index 0000000..42c1e82
+--- /dev/null
++++ b/tests/fixtures/ts-versions/target-es2026/src/index.ts
+@@ -0,0 +1,2 @@
++export const a: number = 1;
++export * as lib from "./lib.js";
+diff --git a/tests/fixtures/ts-versions/target-es2026/src/lib.ts b/tests/fixtures/ts-versions/target-es2026/src/lib.ts
+new file mode 100644
+index 0000000..d0b2be3
+--- /dev/null
++++ b/tests/fixtures/ts-versions/target-es2026/src/lib.ts
+@@ -0,0 +1 @@
++export const l = 1;
+diff --git a/tests/fixtures/ts-versions/target-es2026/src/script.ts b/tests/fixtures/ts-versions/target-es2026/src/script.ts
+new file mode 100644
+index 0000000..5381f17
+--- /dev/null
++++ b/tests/fixtures/ts-versions/target-es2026/src/script.ts
+@@ -0,0 +1,2 @@
++const s: string = "script";
++console.log(s);
+diff --git a/tests/fixtures/ts-versions/target-es2026/tsconfig.json b/tests/fixtures/ts-versions/target-es2026/tsconfig.json
+new file mode 100644
+index 0000000..5e56bc6
+--- /dev/null
++++ b/tests/fixtures/ts-versions/target-es2026/tsconfig.json
+@@ -0,0 +1 @@
++{ "compilerOptions": { "target": "es2026", "module": "esnext", "isolatedModules": true, "strict": true, "rootDir": "src", "outDir": "dist" }, "include": ["src"] }
+-- 
+2.43.0
+

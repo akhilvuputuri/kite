@@ -1,0 +1,240 @@
+From 7c8ecc38be01533dfe489de565c02e49196a5ef4 Mon Sep 17 00:00:00 2001
+From: proto <proto@local>
+Date: Mon, 7 Dec 2026 14:39:53 +0000
+Subject: [PATCH] build: accept namespaces that hold only types (tsc erases
+ them)
+
+---
+ src/transpile.rs                              | 39 ++++++++++++++++++-
+ .../type-namespaces-loose/package.json        |  1 +
+ .../type-namespaces-loose/src/exported.ts     |  8 ++++
+ .../type-namespaces-loose/src/lib.ts          |  2 +
+ .../type-namespaces-loose/src/merged.ts       |  2 +
+ .../type-namespaces-loose/src/script.ts       |  2 +
+ .../type-namespaces-loose/src/types-only.ts   |  2 +
+ .../type-namespaces-loose/tsconfig.json       |  5 +++
+ .../type-namespaces-verbatim/package.json     |  1 +
+ .../type-namespaces-verbatim/src/exported.ts  |  8 ++++
+ .../type-namespaces-verbatim/src/lib.ts       |  2 +
+ .../type-namespaces-verbatim/src/merged.ts    |  2 +
+ .../type-namespaces-verbatim/src/script.ts    |  2 +
+ .../src/types-only.ts                         |  2 +
+ .../type-namespaces-verbatim/tsconfig.json    |  5 +++
+ 15 files changed, 81 insertions(+), 2 deletions(-)
+ create mode 100644 tests/fixtures/typescript/type-namespaces-loose/package.json
+ create mode 100644 tests/fixtures/typescript/type-namespaces-loose/src/exported.ts
+ create mode 100644 tests/fixtures/typescript/type-namespaces-loose/src/lib.ts
+ create mode 100644 tests/fixtures/typescript/type-namespaces-loose/src/merged.ts
+ create mode 100644 tests/fixtures/typescript/type-namespaces-loose/src/script.ts
+ create mode 100644 tests/fixtures/typescript/type-namespaces-loose/src/types-only.ts
+ create mode 100644 tests/fixtures/typescript/type-namespaces-loose/tsconfig.json
+ create mode 100644 tests/fixtures/typescript/type-namespaces-verbatim/package.json
+ create mode 100644 tests/fixtures/typescript/type-namespaces-verbatim/src/exported.ts
+ create mode 100644 tests/fixtures/typescript/type-namespaces-verbatim/src/lib.ts
+ create mode 100644 tests/fixtures/typescript/type-namespaces-verbatim/src/merged.ts
+ create mode 100644 tests/fixtures/typescript/type-namespaces-verbatim/src/script.ts
+ create mode 100644 tests/fixtures/typescript/type-namespaces-verbatim/src/types-only.ts
+ create mode 100644 tests/fixtures/typescript/type-namespaces-verbatim/tsconfig.json
+
+diff --git a/src/transpile.rs b/src/transpile.rs
+index 1f95c5c..5a37c84 100644
+--- a/src/transpile.rs
++++ b/src/transpile.rs
+@@ -160,8 +160,8 @@ impl<'a> Visit<'a> for Scan<'_> {
+     }
+ 
+     fn visit_ts_namespace_declaration(&mut self, it: &TSNamespaceDeclaration<'a>) {
+-        if !it.declare && self.ambient == 0 {
+-            self.refuse(it.span, "a namespace");
++        if !it.declare && self.ambient == 0 && !only_types(it) {
++            self.refuse(it.span, "a namespace with values in it");
+             return;
+         }
+         self.ambient += 1;
+@@ -268,6 +268,31 @@ impl<'a> Visit<'a> for Scan<'_> {
+     }
+ }
+ 
++/// tsc's "non-instantiated" namespace (`getModuleInstanceState`): it holds only interfaces,
++/// type aliases and namespaces like itself, so tsc erases it entirely. Anything else (a
++/// `const enum` included, which `isolatedModules` keeps; an `import =`; even a lone `;`)
++/// makes tsc emit the namespace object, which kite build does not.
++fn only_types(namespace: &TSNamespaceDeclaration) -> bool {
++    use oxc::ast::ast::{Declaration, TSNamespaceDeclarationBody};
++    let declaration = |d: &Declaration| match d {
++        Declaration::TSInterfaceDeclaration(_) | Declaration::TSTypeAliasDeclaration(_) => true,
++        Declaration::TSNamespaceDeclaration(inner) => only_types(inner),
++        _ => false,
++    };
++    match &namespace.body {
++        TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => only_types(inner),
++        TSNamespaceDeclarationBody::TSModuleBlock(block) => {
++            block.directives.is_empty()
++                && block.body.iter().all(|statement| match statement {
++                    Statement::TSInterfaceDeclaration(_) | Statement::TSTypeAliasDeclaration(_) => true,
++                    Statement::TSNamespaceDeclaration(inner) => only_types(inner),
++                    Statement::ExportDeclaration(export) => declaration(&export.declaration),
++                    _ => false,
++                })
++        }
++    }
++}
++
+ fn line_of(source: &str, offset: u32) -> usize {
+     source.as_bytes()[..(offset as usize).min(source.len())]
+         .iter()
+@@ -838,6 +863,9 @@ mod tests {
+         for (source, what) in [
+             ("export const a = 1;\nenum E { A }\n", "an enum"),
+             ("namespace N { export const a = 1; }\n", "a namespace"),
++            ("namespace N { export type T = 1; const enum E { A } }\n", "a namespace"),
++            ("namespace N { ; }\n", "a namespace"),
++            ("namespace N { export namespace M { export const a = 1; } }\n", "a namespace"),
+             (
+                 "function d(_: unknown) {}\n@d class C {}\nexport { C };\n",
+                 "a decorator",
+@@ -941,6 +969,13 @@ mod tests {
+         assert!(compile("export const t = `</script>`;\nexport const u = \"<\\/script>\";\n", VERBATIM).is_err());
+     }
+ 
++    #[test]
++    fn namespaces_of_types_only_are_erased() {
++        let source = "import { A } from \"./a.js\";\nexport namespace N { export type T = A; export interface I {} namespace Deep.Er { type U = 1; } }\nnamespace Empty {}\nexport type X = N.T;\n";
++        assert_eq!(compile(source, LOOSE).unwrap().code, "export {};\n");
++        assert_eq!(js(source), "import { A } from \"./a.js\";\n");
++    }
++
+     #[test]
+     fn syntax_errors_and_jsx_are_reported() {
+         assert!(compile("export const = ;\n", LOOSE).is_err());
+diff --git a/tests/fixtures/typescript/type-namespaces-loose/package.json b/tests/fixtures/typescript/type-namespaces-loose/package.json
+new file mode 100644
+index 0000000..5ffd980
+--- /dev/null
++++ b/tests/fixtures/typescript/type-namespaces-loose/package.json
+@@ -0,0 +1 @@
++{ "type": "module" }
+diff --git a/tests/fixtures/typescript/type-namespaces-loose/src/exported.ts b/tests/fixtures/typescript/type-namespaces-loose/src/exported.ts
+new file mode 100644
+index 0000000..69ae921
+--- /dev/null
++++ b/tests/fixtures/typescript/type-namespaces-loose/src/exported.ts
+@@ -0,0 +1,8 @@
++import { Shape, value } from "./lib.js";
++export namespace Geometry {
++    export type Kind = Shape["kind"];
++    export interface Point { x: number; y: number }
++    export namespace Deep.Er { export type V = typeof value; }
++}
++namespace Empty {}
++export type K = Geometry.Kind;
+diff --git a/tests/fixtures/typescript/type-namespaces-loose/src/lib.ts b/tests/fixtures/typescript/type-namespaces-loose/src/lib.ts
+new file mode 100644
+index 0000000..6be2b10
+--- /dev/null
++++ b/tests/fixtures/typescript/type-namespaces-loose/src/lib.ts
+@@ -0,0 +1,2 @@
++export interface Shape { kind: string }
++export const value = 1;
+diff --git a/tests/fixtures/typescript/type-namespaces-loose/src/merged.ts b/tests/fixtures/typescript/type-namespaces-loose/src/merged.ts
+new file mode 100644
+index 0000000..9434938
+--- /dev/null
++++ b/tests/fixtures/typescript/type-namespaces-loose/src/merged.ts
+@@ -0,0 +1,2 @@
++export const Merged = { a: 1 };
++export namespace Merged { export type A = number; }
+diff --git a/tests/fixtures/typescript/type-namespaces-loose/src/script.ts b/tests/fixtures/typescript/type-namespaces-loose/src/script.ts
+new file mode 100644
+index 0000000..86225cb
+--- /dev/null
++++ b/tests/fixtures/typescript/type-namespaces-loose/src/script.ts
+@@ -0,0 +1,2 @@
++namespace Only { export interface I {} }
++let s: Only.I = {};
+diff --git a/tests/fixtures/typescript/type-namespaces-loose/src/types-only.ts b/tests/fixtures/typescript/type-namespaces-loose/src/types-only.ts
+new file mode 100644
+index 0000000..474442c
+--- /dev/null
++++ b/tests/fixtures/typescript/type-namespaces-loose/src/types-only.ts
+@@ -0,0 +1,2 @@
++namespace Local { export type T = string; }
++export type T = Local.T;
+diff --git a/tests/fixtures/typescript/type-namespaces-loose/tsconfig.json b/tests/fixtures/typescript/type-namespaces-loose/tsconfig.json
+new file mode 100644
+index 0000000..fcacf25
+--- /dev/null
++++ b/tests/fixtures/typescript/type-namespaces-loose/tsconfig.json
+@@ -0,0 +1,5 @@
++{
++  // Namespaces holding only types: tsc erases them, with what follows for imports and markers.
++  "compilerOptions": { "target": "ES2022", "module": "ESNext", "isolatedModules": true, "strict": true, "rootDir": "src", "outDir": "dist" },
++  "include": ["src"]
++}
+diff --git a/tests/fixtures/typescript/type-namespaces-verbatim/package.json b/tests/fixtures/typescript/type-namespaces-verbatim/package.json
+new file mode 100644
+index 0000000..5ffd980
+--- /dev/null
++++ b/tests/fixtures/typescript/type-namespaces-verbatim/package.json
+@@ -0,0 +1 @@
++{ "type": "module" }
+diff --git a/tests/fixtures/typescript/type-namespaces-verbatim/src/exported.ts b/tests/fixtures/typescript/type-namespaces-verbatim/src/exported.ts
+new file mode 100644
+index 0000000..9e19ee6
+--- /dev/null
++++ b/tests/fixtures/typescript/type-namespaces-verbatim/src/exported.ts
+@@ -0,0 +1,8 @@
++import { type Shape, value } from "./lib.js";
++export namespace Geometry {
++    export type Kind = Shape["kind"];
++    export interface Point { x: number; y: number }
++    export namespace Deep.Er { export type V = typeof value; }
++}
++namespace Empty {}
++export type K = Geometry.Kind;
+diff --git a/tests/fixtures/typescript/type-namespaces-verbatim/src/lib.ts b/tests/fixtures/typescript/type-namespaces-verbatim/src/lib.ts
+new file mode 100644
+index 0000000..6be2b10
+--- /dev/null
++++ b/tests/fixtures/typescript/type-namespaces-verbatim/src/lib.ts
+@@ -0,0 +1,2 @@
++export interface Shape { kind: string }
++export const value = 1;
+diff --git a/tests/fixtures/typescript/type-namespaces-verbatim/src/merged.ts b/tests/fixtures/typescript/type-namespaces-verbatim/src/merged.ts
+new file mode 100644
+index 0000000..9434938
+--- /dev/null
++++ b/tests/fixtures/typescript/type-namespaces-verbatim/src/merged.ts
+@@ -0,0 +1,2 @@
++export const Merged = { a: 1 };
++export namespace Merged { export type A = number; }
+diff --git a/tests/fixtures/typescript/type-namespaces-verbatim/src/script.ts b/tests/fixtures/typescript/type-namespaces-verbatim/src/script.ts
+new file mode 100644
+index 0000000..86225cb
+--- /dev/null
++++ b/tests/fixtures/typescript/type-namespaces-verbatim/src/script.ts
+@@ -0,0 +1,2 @@
++namespace Only { export interface I {} }
++let s: Only.I = {};
+diff --git a/tests/fixtures/typescript/type-namespaces-verbatim/src/types-only.ts b/tests/fixtures/typescript/type-namespaces-verbatim/src/types-only.ts
+new file mode 100644
+index 0000000..474442c
+--- /dev/null
++++ b/tests/fixtures/typescript/type-namespaces-verbatim/src/types-only.ts
+@@ -0,0 +1,2 @@
++namespace Local { export type T = string; }
++export type T = Local.T;
+diff --git a/tests/fixtures/typescript/type-namespaces-verbatim/tsconfig.json b/tests/fixtures/typescript/type-namespaces-verbatim/tsconfig.json
+new file mode 100644
+index 0000000..eeeef71
+--- /dev/null
++++ b/tests/fixtures/typescript/type-namespaces-verbatim/tsconfig.json
+@@ -0,0 +1,5 @@
++{
++  // Namespaces holding only types: tsc erases them, with what follows for imports and markers.
++  "compilerOptions": { "target": "ES2022", "module": "ESNext", "verbatimModuleSyntax": true, "strict": true, "rootDir": "src", "outDir": "dist" },
++  "include": ["src"]
++}
+-- 
+2.43.0
+

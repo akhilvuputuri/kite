@@ -1,0 +1,749 @@
+From 9332e1e2f74e2c3960b2c108ca545e858cb88bb7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 15:18:12 +0000
+Subject: [PATCH] build: jsx preserve/react-native; experimental .d.ts via oxc
+ isolated declarations
+
+- jsx: preserve writes .jsx, react-native writes .js, JSX kept as written. The oxc JSX
+  transform is now always off, which also stops the displayName oxc added to
+  createReactClass({...}) calls (tsc never adds it).
+- declaration + isolatedDeclarations: the .d.ts oxc derives from one file, with tsc's
+  namespace export stripping. Off unless KITE_EXPERIMENTAL_DTS=1: 13 of 460 effect
+  declaration files still differ from tsc in ways one file cannot show.
+- harness: ast-diff walks .jsx and .d.ts and ignores ParenthesizedType; fixtures may set
+  kite environment variables in kite.env.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01417tXFAXFSH3VAre5gQj7q
+---
+ Cargo.lock                                    |  19 +++
+ Cargo.toml                                    |   2 +-
+ harness/ast-diff.mjs                          |  18 ++-
+ harness/build-parity.sh                       |   5 +-
+ harness/matrix/src/react-class-call.ts        |   2 +
+ src/build.rs                                  |  26 +++-
+ src/transpile.rs                              | 128 +++++++++++++++++-
+ src/tsconfig.rs                               |  33 ++++-
+ .../typescript/isolated-declarations/kite.env |   1 +
+ .../isolated-declarations/package.json        |   1 +
+ .../isolated-declarations/src/index.ts        |  16 +++
+ .../isolated-declarations/src/shapes.ts       |  34 +++++
+ .../isolated-declarations/tsconfig.json       |   4 +
+ .../typescript/jsx-preserve/package.json      |   1 +
+ .../typescript/jsx-preserve/src/App.tsx       |  17 +++
+ .../typescript/jsx-preserve/src/jsx.d.ts      |   5 +
+ .../typescript/jsx-preserve/src/util.ts       |   2 +
+ .../typescript/jsx-preserve/tsconfig.json     |   4 +
+ .../typescript/jsx-react-native/package.json  |   1 +
+ .../typescript/jsx-react-native/src/App.tsx   |  17 +++
+ .../typescript/jsx-react-native/src/jsx.d.ts  |   5 +
+ .../typescript/jsx-react-native/src/util.ts   |   2 +
+ .../typescript/jsx-react-native/tsconfig.json |   4 +
+ 23 files changed, 332 insertions(+), 15 deletions(-)
+ create mode 100644 harness/matrix/src/react-class-call.ts
+ create mode 100644 tests/fixtures/typescript/isolated-declarations/kite.env
+ create mode 100644 tests/fixtures/typescript/isolated-declarations/package.json
+ create mode 100644 tests/fixtures/typescript/isolated-declarations/src/index.ts
+ create mode 100644 tests/fixtures/typescript/isolated-declarations/src/shapes.ts
+ create mode 100644 tests/fixtures/typescript/isolated-declarations/tsconfig.json
+ create mode 100644 tests/fixtures/typescript/jsx-preserve/package.json
+ create mode 100644 tests/fixtures/typescript/jsx-preserve/src/App.tsx
+ create mode 100644 tests/fixtures/typescript/jsx-preserve/src/jsx.d.ts
+ create mode 100644 tests/fixtures/typescript/jsx-preserve/src/util.ts
+ create mode 100644 tests/fixtures/typescript/jsx-preserve/tsconfig.json
+ create mode 100644 tests/fixtures/typescript/jsx-react-native/package.json
+ create mode 100644 tests/fixtures/typescript/jsx-react-native/src/App.tsx
+ create mode 100644 tests/fixtures/typescript/jsx-react-native/src/jsx.d.ts
+ create mode 100644 tests/fixtures/typescript/jsx-react-native/src/util.ts
+ create mode 100644 tests/fixtures/typescript/jsx-react-native/tsconfig.json
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 14d5145..e13c2b8 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -562,6 +562,7 @@ dependencies = [
+  "oxc_ast_visit",
+  "oxc_codegen",
+  "oxc_diagnostics",
++ "oxc_isolated_declarations",
+  "oxc_parser",
+  "oxc_semantic",
+  "oxc_span",
+@@ -737,6 +738,24 @@ dependencies = [
+  "serde",
+ ]
+ 
++[[package]]
++name = "oxc_isolated_declarations"
++version = "0.162.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ad4909922ecc0d55d68efd3c6df77753c20c07b594f77db98c5a9750f1f7acf2"
++dependencies = [
++ "bitflags",
++ "oxc_allocator",
++ "oxc_ast",
++ "oxc_ast_visit",
++ "oxc_diagnostics",
++ "oxc_ecmascript",
++ "oxc_span",
++ "oxc_str",
++ "oxc_syntax",
++ "rustc-hash",
++]
++
+ [[package]]
+ name = "oxc_parser"
+ version = "0.162.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index a31faee..12a12ea 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -16,7 +16,7 @@ path = "src/main.rs"
+ base64 = "0.22"
+ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+ libc = "0.2"
+-oxc = { version = "0.162.0", default-features = false, features = ["ast_visit", "codegen", "semantic", "transformer"] }
++oxc = { version = "0.162.0", default-features = false, features = ["ast_visit", "codegen", "isolated_declarations", "semantic", "transformer"] }
+ serde = "1"
+ serde_json = { version = "1", features = ["preserve_order"] }
+ sha1 = "0.10"
+diff --git a/harness/ast-diff.mjs b/harness/ast-diff.mjs
+index 8f6bd8c..df05906 100644
+--- a/harness/ast-diff.mjs
++++ b/harness/ast-diff.mjs
+@@ -22,7 +22,7 @@ const BODIES = new Set([K.IfStatement, K.ForStatement, K.ForInStatement, K.ForOf
+ 
+ function simplify(node, parent) {
+   for (;;) {
+-    if (node.kind === K.ParenthesizedExpression) node = node.expression;
++    if (node.kind === K.ParenthesizedExpression || node.kind === K.ParenthesizedType) node = node.expression ?? node.type;
+     else if (node.kind === K.Block && parent && BODIES.has(parent.kind) && node.statements.length === 1 && !DECLARATIONS.has(node.statements[0].kind)) node = node.statements[0];
+     else return node;
+   }
+@@ -51,8 +51,16 @@ function leaf(node) {
+     case K.NumericLiteral: return String(Number(node.text));
+     case K.BigIntLiteral: return String(BigInt(node.text.replace(/n$/, "").replaceAll("_", "")));
+     case K.RegularExpressionLiteral: return node.text;
+-    // `import defer` is a field of the clause, not a child.
+-    case K.ImportClause: return node.phaseModifier ? K[node.phaseModifier] : undefined;
++    // JSX text is kept as written, whitespace included (it decides the runtime string).
++    case K.JsxText: return JSON.stringify(node.text);
++    // `import defer` and `import type` are fields of the clause, not children.
++    case K.ImportClause: return `${node.phaseModifier ? K[node.phaseModifier] : ""}${node.isTypeOnly ? " type" : ""}`;
++    // Declaration files: more keywords held as fields.
++    case K.ImportSpecifier: case K.ExportSpecifier: case K.ExportDeclaration: case K.ImportEqualsDeclaration: return node.isTypeOnly ? "type" : undefined;
++    case K.TypeOperator: return K[node.operator];
++    case K.ImportType: return node.isTypeOf ? "typeof" : undefined;
++    case K.ModuleDeclaration: return String(node.flags & (ts.NodeFlags.Namespace | ts.NodeFlags.GlobalAugmentation));
++    case K.ExportAssignment: return node.isExportEquals ? "=" : "default";
+     // Operators and keywords these nodes hold as fields, not as child tokens.
+     case K.PrefixUnaryExpression: case K.PostfixUnaryExpression: return K[node.operator];
+     case K.HeritageClause: return K[node.token];
+@@ -81,8 +89,8 @@ function diff(x, y, fx, fy, px, py) {
+   return null;
+ }
+ const walk = (dir, base = dir) => readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
+-  entry.isDirectory() ? walk(join(dir, entry.name), base) : /\.m?js$/.test(entry.name) ? [join(dir, entry.name).slice(base.length + 1)] : []);
+-const parse = (path) => ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.ESNext, true, ts.ScriptKind.JS);
++  entry.isDirectory() ? walk(join(dir, entry.name), base) : /\.(m?js|jsx)$|\.d\.m?ts$/.test(entry.name) ? [join(dir, entry.name).slice(base.length + 1)] : []);
++const parse = (path) => ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.ESNext, true, path.endsWith(".jsx") ? ts.ScriptKind.JSX : /\.d\.m?ts$/.test(path) ? ts.ScriptKind.TS : ts.ScriptKind.JS);
+ 
+ let same = 0;
+ const differences = [];
+diff --git a/harness/build-parity.sh b/harness/build-parity.sh
+index ce7a3e9..7b68c80 100755
+--- a/harness/build-parity.sh
++++ b/harness/build-parity.sh
+@@ -59,6 +59,8 @@ differ 'a(); export {};' 'a();'
+ differ 'if (a) { let b; }' 'if (a) let b;'
+ differ 'class A { static x = 1; }' 'class A { x = 1; }'
+ differ 'let a = 1;' 'const a = 1;'
++differ 'const a = <a b="1">x  y</a>;' 'const a = <a b="1">x y</a>;'
++equal 'const a = (<a b="1">{c}</a>);' 'const a = <a b="1">{c}</a>;'
+ 
+ failed=0
+ for fixture in "$@"; do
+@@ -70,7 +72,8 @@ for fixture in "$@"; do
+   done
+   # tsc type-checks too, so a fixture that is not valid TypeScript fails here.
+   (cd "$work/$name-tsc" && "$work/node_modules/.bin/tsc" -p .)
+-  (cd "$work/$name-kite" && "$kite" --quiet build)
++  # A fixture may name environment variables for kite (e.g. an experimental switch) in kite.env.
++  (cd "$work/$name-kite" && env $(cat kite.env 2>/dev/null) "$kite" --quiet build)
+   if ! (cd "$parser" && node "$here/ast-diff.mjs" "$work/$name-tsc/dist" "$work/$name-kite/dist"); then
+     failed=1
+   fi
+diff --git a/harness/matrix/src/react-class-call.ts b/harness/matrix/src/react-class-call.ts
+new file mode 100644
+index 0000000..df38392
+--- /dev/null
++++ b/harness/matrix/src/react-class-call.ts
+@@ -0,0 +1,2 @@
++declare function createReactClass(spec: object): unknown;
++export const Widget = createReactClass({ render() { return null; } });
+diff --git a/src/build.rs b/src/build.rs
+index b619630..6f7992c 100644
+--- a/src/build.rs
++++ b/src/build.rs
+@@ -77,9 +77,15 @@ fn output_extension(
+         ));
+     }
+     if name.ends_with(".tsx") {
+-        return Err(format!(
+-            "{shown}: kite build does not compile JSX yet; use tsc for this project"
+-        ));
++        let Some(extension) = project.jsx_extension else {
++            return Err(format!(
++                "{shown}: kite build compiles JSX only when jsx is \"preserve\" or \"react-native\"; use tsc for this project"
++            ));
++        };
++        if project.node_modules_format && !package_is_module(source.parent().unwrap_or(Path::new("/")), modules) {
++            return Err(format!("{shown}: tsc compiles this file to CommonJS; use tsc for this project"));
++        }
++        return Ok(extension);
+     }
+     if project.node_modules_format && !package_is_module(source.parent().unwrap_or(Path::new("/")), modules) {
+         return Err(format!(
+@@ -90,6 +96,12 @@ fn output_extension(
+     Ok("js")
+ }
+ 
++/// `a.d.ts` for `a.ts`/`a.tsx`, `a.d.mts` for `a.mts`, given the source's path under the output folder.
++fn declaration_path(relative_source: &Path, extension: &str) -> PathBuf {
++    let stem = relative_source.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
++    relative_source.with_file_name(format!("{stem}.{}", if extension == "mjs" { "d.mts" } else { "d.ts" }))
++}
++
+ /// The files a module specifier could mean, in the order tsc tries them.
+ fn candidates(base: &Path) -> Vec<PathBuf> {
+     let text = base.to_string_lossy();
+@@ -421,6 +433,9 @@ pub fn build(options: &BuildOptions) -> Result<u8, String> {
+         let relative = source.strip_prefix(&root_dir).expect("checked above");
+         let target = project.out_dir.join(relative).with_extension(extension);
+         let mut all = vec![target.clone()];
++        if project.options.declarations {
++            all.push(declaration_path(&project.declaration_dir.join(relative), extension));
++        }
+         if project.options.source_maps == transpile::SourceMaps::File {
+             let mut map = target.into_os_string();
+             map.push(".map");
+@@ -476,6 +491,11 @@ pub fn build(options: &BuildOptions) -> Result<u8, String> {
+             changed += usize::from(write_if_changed(Path::new(&path), map)?);
+             outputs.extend(seen(Path::new(&path), map));
+         }
++        if let Some(declaration) = &written.declaration {
++            let path = declaration_path(&project.declaration_dir.join(relative), result.extension);
++            changed += usize::from(write_if_changed(&path, declaration)?);
++            outputs.extend(seen(&path, declaration));
++        }
+         let entry = Entry { source: result.source, specifiers: result.specifiers, references: result.references, outputs };
+         Ok((changed, entry))
+     })?;
+diff --git a/src/transpile.rs b/src/transpile.rs
+index 5a37c84..ae97901 100644
+--- a/src/transpile.rs
++++ b/src/transpile.rs
+@@ -60,6 +60,12 @@ pub struct Options {
+     /// `module` is unset, `es2015` or `es6` as written in the config: tsc rewrites
+     /// `export * as ns from "x"` into an import and a named export there.
+     pub es2015_module: bool,
++    /// `jsx` is `preserve` or `react-native`: a `.tsx` file only loses its types.
++    pub jsx_kept: bool,
++    /// `declaration` with `isolatedDeclarations`: write the `.d.ts` oxc derives from the file alone.
++    pub declarations: bool,
++    /// `stripInternal`.
++    pub strip_internal: bool,
+ }
+ 
+ /// One compiled file, before it knows where it will be written.
+@@ -73,6 +79,8 @@ pub struct Output {
+     pub specifiers: Vec<String>,
+     /// The targets of `/// <reference path="..." />` lines.
+     pub references: Vec<String>,
++    /// The declaration file, when asked for.
++    pub declaration: Option<String>,
+ }
+ 
+ /// The names a compiled file and its map refer to each other by.
+@@ -88,14 +96,16 @@ pub struct Names<'a> {
+ pub struct Written {
+     pub code: String,
+     pub map: Option<String>,
++    pub declaration: Option<String>,
+ }
+ 
+ impl Output {
+     /// Names the output and its source in the map, and points the code at the map.
+     pub fn finish(self, source_text: &str, options: Options, names: &Names) -> Result<Written, String> {
+         let mut code = self.code;
++        let declaration = self.declaration;
+         let Some((map_names, mappings)) = self.map else {
+-            return Ok(Written { code, map: None });
++            return Ok(Written { code, map: None, declaration });
+         };
+         // tsc's field order.
+         let mut ordered = Map::new();
+@@ -115,10 +125,10 @@ impl Output {
+         if options.source_maps == SourceMaps::Inline {
+             let encoded = base64::engine::general_purpose::STANDARD.encode(json.as_bytes());
+             code.push_str(&format!("//# sourceMappingURL=data:application/json;base64,{encoded}"));
+-            return Ok(Written { code, map: None });
++            return Ok(Written { code, map: None, declaration });
+         }
+         code.push_str(&format!("//# sourceMappingURL={}.map", names.file));
+-        Ok(Written { code, map: Some(json) })
++        Ok(Written { code, map: Some(json), declaration })
+     }
+ }
+ 
+@@ -268,6 +278,49 @@ impl<'a> Visit<'a> for Scan<'_> {
+     }
+ }
+ 
++/// tsc's declaration emit (`declarations.ts`, module blocks): in a namespace whose members are
++/// all exported and that has no `export {}`-style marker, the `export` keywords are dropped,
++/// since everything in an ambient namespace is exported anyway. oxc keeps them.
++fn strip_namespace_exports<'a>(allocator: &'a Allocator, body: &mut oxc::allocator::Vec<'a, Statement<'a>>, inside: bool) {
++    use oxc::allocator::TakeIn;
++    use oxc::ast::ast::{Declaration, TSNamespaceDeclarationBody};
++    fn visit_namespace<'a>(allocator: &'a Allocator, ns: &mut TSNamespaceDeclaration<'a>) {
++        let mut ns = ns;
++        loop {
++            match &mut ns.body {
++                TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => ns = inner,
++                TSNamespaceDeclarationBody::TSModuleBlock(block) => {
++                    strip_namespace_exports(allocator, &mut block.body, true);
++                    return;
++                }
++            }
++        }
++    }
++    for statement in body.iter_mut() {
++        match statement {
++            Statement::TSNamespaceDeclaration(ns) => visit_namespace(allocator, ns),
++            Statement::ExportDeclaration(export) => {
++                if let Declaration::TSNamespaceDeclaration(ns) = &mut export.declaration {
++                    visit_namespace(allocator, ns);
++                }
++            }
++            _ => {}
++        }
++    }
++    if !inside {
++        return;
++    }
++    let all_exported = body.iter().all(|s| matches!(s, Statement::ExportDeclaration(_)));
++    if all_exported {
++        for statement in body.iter_mut() {
++            if let Statement::ExportDeclaration(export) = statement {
++                let declaration = export.declaration.take_in(&allocator);
++                *statement = Statement::from(declaration);
++            }
++        }
++    }
++}
++
+ /// tsc's "non-instantiated" namespace (`getModuleInstanceState`): it holds only interfaces,
+ /// type aliases and namespaces like itself, so tsc erases it entirely. Anything else (a
+ /// `const enum` included, which `isolatedModules` keeps; an `import =`; even a lone `;`)
+@@ -582,7 +635,7 @@ fn transpile_in(allocator: &Allocator, path: &Path, source: &str, options: Optio
+         )
+     };
+     let source_type = SourceType::from_path(path).map_err(|e| format!("{shown}: {e}"))?;
+-    if source_type.is_jsx() {
++    if source_type.is_jsx() && !options.jsx_kept {
+         return Err(format!(
+             "{shown}: kite build does not compile JSX yet; use tsc for this project"
+         ));
+@@ -598,6 +651,38 @@ fn transpile_in(allocator: &Allocator, path: &Path, source: &str, options: Optio
+     }
+     let mut program = parsed.program;
+ 
++    // From the program as written, before anything is erased.
++    let declaration = if options.declarations {
++        use oxc::isolated_declarations::{IsolatedDeclarations, IsolatedDeclarationsOptions};
++        let mut declared = IsolatedDeclarations::new(allocator, IsolatedDeclarationsOptions { strip_internal: options.strip_internal })
++            .build(&program);
++        strip_namespace_exports(allocator, &mut declared.program.body, false);
++        if let Some(error) = declared.diagnostics.first()
++            && std::env::var_os("KITE_DTS_PROBE").is_some()
++        {
++            // Measurement only: report and carry on without this file's declaration.
++            eprintln!("dts-refused\t{shown}\t{}", error.to_string().replace('\n', " "));
++            None
++        } else if let Some(error) = declared.diagnostics.first() {
++            return Err(format!(
++                "{shown}: {error} (isolatedDeclarations); kite build writes a declaration file only when one file decides it"
++            ));
++        } else {
++        let printed = Codegen::new()
++            .with_options(CodegenOptions {
++                indent_char: IndentChar::Space,
++                indent_width: 4,
++                comments: if options.remove_comments { CommentOptions::disabled() } else { CommentOptions::default() },
++                ..CodegenOptions::default()
++            })
++            .with_source_text(source)
++            .build(&declared.program);
++            Some(printed.code)
++        }
++    } else {
++        None
++    };
++
+     let mut scan = Scan {
+         esnext: options.esnext,
+         ambient: 0,
+@@ -630,6 +715,9 @@ fn transpile_in(allocator: &Allocator, path: &Path, source: &str, options: Optio
+     }
+     // Nothing is lowered: only targets where tsc lowers nothing either are accepted.
+     let mut transform = TransformOptions::from_target("esnext")?;
++    // No JSX transform at all: JSX is kept as written, and the React display-name pass (which
++    // would add `displayName` to `createReactClass({...})` calls, even in .ts files) stays off.
++    transform.jsx = oxc::transformer::JsxOptions::disable();
+     transform.typescript.only_remove_type_imports = options.verbatim_module_syntax;
+     let transformed = Transformer::new(allocator, path, &transform).build_with_scoping(scoping, &mut program);
+     if let Some(error) = transformed.diagnostics.first() {
+@@ -735,6 +823,7 @@ fn transpile_in(allocator: &Allocator, path: &Path, source: &str, options: Optio
+         map,
+         specifiers: scan.specifiers,
+         references: reference_paths(source),
++        declaration,
+     })
+ }
+ 
+@@ -756,6 +845,9 @@ mod tests {
+         source_maps: SourceMaps::None,
+         inline_sources: false,
+         es2015_module: false,
++        jsx_kept: false,
++        declarations: false,
++        strip_internal: false,
+     };
+     const LOOSE: Options = Options {
+         verbatim_module_syntax: false,
+@@ -770,6 +862,21 @@ mod tests {
+         compile(source, VERBATIM).unwrap().code
+     }
+ 
++    #[test]
++    fn declarations_follow_tsc_or_refuse() {
++        let options = Options { declarations: true, ..VERBATIM };
++        let written = compile(
++            "export namespace N { export type A = 1; export interface B { b: A } }\nexport function f(a: number): number { return a; }\n",
++            options,
++        )
++        .unwrap();
++        let d = written.declaration.unwrap();
++        assert!(d.contains("type A = 1;") && !d.contains("export type A"), "{d}");
++        assert!(d.contains("export declare function f(a: number): number;"), "{d}");
++        let err = compile("export function g(a: number) { return a; }\n", options).map(|_| ()).unwrap_err();
++        assert!(err.contains("isolatedDeclarations"), "{err}");
++    }
++
+     #[test]
+     fn types_are_erased_and_values_kept() {
+         let out = js("import { type A, b } from \"./b.js\";\nexport const c: A = b as A;\n");
+@@ -976,6 +1083,19 @@ mod tests {
+         assert_eq!(js(source), "import { A } from \"./a.js\";\n");
+     }
+ 
++    #[test]
++    fn kept_jsx_only_loses_its_types_and_create_react_class_is_left_alone() {
++        let options = Options { jsx_kept: true, ..LOOSE };
++        let out = transpile(Path::new("src/a.tsx"), "export const A = (p: { n: number }) => <div id=\"x\">{p.n as number}<>{'t'}</></div>;\n", options)
++            .unwrap()
++            .finish("", options, &NAMES)
++            .unwrap()
++            .code;
++        assert!(out.contains("<div id=\"x\">{p.n}<>{\"t\"}</></div>") || out.contains("<div id=\"x\">{p.n}<>{'t'}</></div>"), "{out}");
++        let plain = js("declare function createReactClass(o: object): unknown;\nexport const W = createReactClass({ render() { return null; } });\n");
++        assert!(!plain.contains("displayName"), "{plain}");
++    }
++
+     #[test]
+     fn syntax_errors_and_jsx_are_reported() {
+         assert!(compile("export const = ;\n", LOOSE).is_err());
+diff --git a/src/tsconfig.rs b/src/tsconfig.rs
+index 002e487..9463c01 100644
+--- a/src/tsconfig.rs
++++ b/src/tsconfig.rs
+@@ -67,8 +67,12 @@ pub struct Project {
+     /// `rootDir`, when the config sets it. Otherwise see `root_default`.
+     pub root_dir: Option<PathBuf>,
+     pub root_default: RootDefault,
++    /// The output extension of a `.tsx` file, when `jsx` keeps JSX as written.
++    pub jsx_extension: Option<&'static str>,
+     pub config_dir: PathBuf,
+     pub out_dir: PathBuf,
++    /// `declarationDir`, else outDir: where declaration files go.
++    pub declaration_dir: PathBuf,
+     pub options: Options,
+     /// `module` is a Node mode, where a file's package decides whether it is an ES module.
+     pub node_modules_format: bool,
+@@ -462,7 +466,22 @@ pub fn load_project(config: &Path, skip_declarations: bool) -> Result<Project, S
+             "{shown}: this project emits no JavaScript (noEmit or emitDeclarationOnly)"
+         ));
+     }
+-    if (flag("declaration") || flag("composite")) && !skip_declarations {
++    // Experimental: 13 of 460 effect declaration files still differ from tsc (import elision
++    // where a namespace import shadows a global type, renamed infer parameters, non-exported
++    // declarations tsc copies in), and none of these is detectable from one file, so the
++    // declaration path stays off unless asked for.
++    let emit_declarations = (flag("declaration") || flag("composite"))
++        && !skip_declarations
++        && flag("isolatedDeclarations")
++        && std::env::var_os("KITE_EXPERIMENTAL_DTS").is_some_and(|v| v == "1");
++    if emit_declarations {
++        for key in ["declarationMap", "emitDeclarationOnly"] {
++            if flag(key) {
++                return Err(refuse(&format!("{key} is not supported")));
++            }
++        }
++    }
++    if (flag("declaration") || flag("composite")) && !skip_declarations && !emit_declarations {
+         return Err(format!(
+             "{shown}: this project emits declaration files, which need tsc. \
+              Pass --skip-declarations to write only the JavaScript"
+@@ -539,6 +558,13 @@ pub fn load_project(config: &Path, skip_declarations: bool) -> Result<Project, S
+             "kite build writes ES modules only, not module {module:?}"
+         )));
+     }
++    // `preserve` writes .jsx, `react-native` .js; both keep JSX as written. Any other value
++    // (react, react-jsx, react-jsxdev) rewrites it, and .tsx files are refused then.
++    let jsx = match text("jsx").as_deref() {
++        Some("preserve") => Some("jsx"),
++        Some("react-native") => Some("js"),
++        _ => None,
++    };
+     let verbatim = flag("verbatimModuleSyntax");
+     if !verbatim && !flag("isolatedModules") {
+         return Err(refuse(
+@@ -613,8 +639,10 @@ pub fn load_project(config: &Path, skip_declarations: bool) -> Result<Project, S
+         _ => RootDefault::Unknown,
+     };
+     Ok(Project {
++        declaration_dir: dir_of("declarationDir").unwrap_or_else(|| out_dir.clone()),
+         root_dir,
+         root_default,
++        jsx_extension: jsx,
+         config_dir: config_dir.clone(),
+         out_dir,
+         options: Options {
+@@ -627,6 +655,9 @@ pub fn load_project(config: &Path, skip_declarations: bool) -> Result<Project, S
+             source_maps,
+             inline_sources: flag("inlineSources"),
+             es2015_module: ["es2015", "es6"].contains(&module.as_str()),
++            jsx_kept: jsx.is_some(),
++            declarations: emit_declarations,
++            strip_internal: flag("stripInternal"),
+         },
+         node_modules_format,
+         auto_detection: detection == "auto",
+diff --git a/tests/fixtures/typescript/isolated-declarations/kite.env b/tests/fixtures/typescript/isolated-declarations/kite.env
+new file mode 100644
+index 0000000..1108ded
+--- /dev/null
++++ b/tests/fixtures/typescript/isolated-declarations/kite.env
+@@ -0,0 +1 @@
++KITE_EXPERIMENTAL_DTS=1
+diff --git a/tests/fixtures/typescript/isolated-declarations/package.json b/tests/fixtures/typescript/isolated-declarations/package.json
+new file mode 100644
+index 0000000..5ffd980
+--- /dev/null
++++ b/tests/fixtures/typescript/isolated-declarations/package.json
+@@ -0,0 +1 @@
++{ "type": "module" }
+diff --git a/tests/fixtures/typescript/isolated-declarations/src/index.ts b/tests/fixtures/typescript/isolated-declarations/src/index.ts
+new file mode 100644
+index 0000000..6286df2
+--- /dev/null
++++ b/tests/fixtures/typescript/isolated-declarations/src/index.ts
+@@ -0,0 +1,16 @@
++export * from "./shapes.js";
++export * as shapes from "./shapes.js";
++export { default as Main, type Point as P } from "./shapes.js";
++import type { Kind } from "./shapes.js";
++export type Mapped<T> = { readonly [K in keyof T as `get${Capitalize<string & K>}`]-?: () => T[K] };
++export type Cond<T> = T extends Array<infer U> ? U : never;
++export function generic<T extends object, K extends keyof T>(obj: T, key: K): T[K] { return obj[key]; }
++export function assertIsString(v: unknown): asserts v is string {}
++export function isKind(v: string): v is Kind { return v === "circle"; }
++declare module "./shapes.js" { interface Point { z?: number } }
++declare global { interface Window { kiteTest?: boolean } }
++export namespace Types { export type A = 1; export interface B { b: A } }
++/** @internal */
++export const internalThing: number = 1;
++export async function load(): Promise<void> {}
++export class Box<in out T> { constructor(readonly value: T) {} map<U>(f: (v: T) => U): Box<U> { return new Box(f(this.value)); } }
+diff --git a/tests/fixtures/typescript/isolated-declarations/src/shapes.ts b/tests/fixtures/typescript/isolated-declarations/src/shapes.ts
+new file mode 100644
+index 0000000..a7f5a01
+--- /dev/null
++++ b/tests/fixtures/typescript/isolated-declarations/src/shapes.ts
+@@ -0,0 +1,34 @@
++/** A point. */
++export interface Point { readonly x: number; y?: number }
++export type Kind = "circle" | "square";
++export declare enum Color { Red, Green }
++export type ColorName = keyof typeof Color;
++
++export abstract class Shape<T extends Kind = Kind> implements Iterable<number> {
++    static count: number = 0;
++    #secret = 1;
++    protected abstract readonly kind: T;
++    private cache?: Map<string, number>;
++    constructor(public readonly origin: Point, private label: string = "") {}
++    get name(): string { return this.label; }
++    set name(v: string) { this.label = v; }
++    abstract area(): number;
++    *[Symbol.iterator](): Iterator<number> { yield this.area(); }
++    static create(): Shape | undefined { return undefined; }
++}
++
++export function overloaded(a: string): string;
++export function overloaded(a: number): number;
++export function overloaded(a: string | number): string | number { return a; }
++
++export const answer = 42;
++export const tuple = [1, "a"] as const;
++export const config = { debug: false, level: 3 } as const;
++export const fn = (a: number, b = "x"): string => b + a;
++export let mutable: string[] = [];
++const hidden: Point = { x: 1 };
++export { hidden as visible };
++export default class Main extends Shape<"circle"> {
++    protected readonly kind = "circle" as const;
++    area(): number { return 0; }
++}
+diff --git a/tests/fixtures/typescript/isolated-declarations/tsconfig.json b/tests/fixtures/typescript/isolated-declarations/tsconfig.json
+new file mode 100644
+index 0000000..0048f7f
+--- /dev/null
++++ b/tests/fixtures/typescript/isolated-declarations/tsconfig.json
+@@ -0,0 +1,4 @@
++{
++  "compilerOptions": { "target": "ES2022", "module": "ESNext", "isolatedModules": true, "isolatedDeclarations": true, "declaration": true, "strict": true, "rootDir": "src", "outDir": "dist", "skipLibCheck": true, "types": [] },
++  "include": ["src"]
++}
+diff --git a/tests/fixtures/typescript/jsx-preserve/package.json b/tests/fixtures/typescript/jsx-preserve/package.json
+new file mode 100644
+index 0000000..5ffd980
+--- /dev/null
++++ b/tests/fixtures/typescript/jsx-preserve/package.json
+@@ -0,0 +1 @@
++{ "type": "module" }
+diff --git a/tests/fixtures/typescript/jsx-preserve/src/App.tsx b/tests/fixtures/typescript/jsx-preserve/src/App.tsx
+new file mode 100644
+index 0000000..59e0176
+--- /dev/null
++++ b/tests/fixtures/typescript/jsx-preserve/src/App.tsx
+@@ -0,0 +1,17 @@
++import { label, type Props } from "./util.js";
++
++export function Item<T extends string>({ name, count }: Props<T>) {
++    return (
++        <li className="item" data-count={count!} aria-label={label as string}>
++            {name} &amp; more   text
++            <>
++                <span key={1} {...{ id: "s" }}>{count > 1 ? "many" : <b>one</b>}</span>
++            </>
++            {/* a comment */}
++            <ns:tag attr='single' />
++        </li>
++    );
++}
++
++export const List = (props: { items: string[] }) => <ul>{props.items.map((n) => <Item<string> name={n} count={1} />)}</ul>;
++export const Generic = <T,>(x: T) => x;
+diff --git a/tests/fixtures/typescript/jsx-preserve/src/jsx.d.ts b/tests/fixtures/typescript/jsx-preserve/src/jsx.d.ts
+new file mode 100644
+index 0000000..c39319f
+--- /dev/null
++++ b/tests/fixtures/typescript/jsx-preserve/src/jsx.d.ts
+@@ -0,0 +1,5 @@
++declare namespace JSX {
++    interface IntrinsicElements { [name: string]: any }
++    interface Element {}
++    interface ElementChildrenAttribute { children: {} }
++}
+diff --git a/tests/fixtures/typescript/jsx-preserve/src/util.ts b/tests/fixtures/typescript/jsx-preserve/src/util.ts
+new file mode 100644
+index 0000000..be4c8bc
+--- /dev/null
++++ b/tests/fixtures/typescript/jsx-preserve/src/util.ts
+@@ -0,0 +1,2 @@
++export interface Props<T> { name: T; count: number }
++export const label = "label";
+diff --git a/tests/fixtures/typescript/jsx-preserve/tsconfig.json b/tests/fixtures/typescript/jsx-preserve/tsconfig.json
+new file mode 100644
+index 0000000..9b7cfe0
+--- /dev/null
++++ b/tests/fixtures/typescript/jsx-preserve/tsconfig.json
+@@ -0,0 +1,4 @@
++{
++  "compilerOptions": { "target": "ES2022", "module": "ESNext", "jsx": "preserve", "isolatedModules": true, "strict": true, "rootDir": "src", "outDir": "dist", "sourceMap": true, "skipLibCheck": true, "types": [] },
++  "include": ["src"]
++}
+diff --git a/tests/fixtures/typescript/jsx-react-native/package.json b/tests/fixtures/typescript/jsx-react-native/package.json
+new file mode 100644
+index 0000000..5ffd980
+--- /dev/null
++++ b/tests/fixtures/typescript/jsx-react-native/package.json
+@@ -0,0 +1 @@
++{ "type": "module" }
+diff --git a/tests/fixtures/typescript/jsx-react-native/src/App.tsx b/tests/fixtures/typescript/jsx-react-native/src/App.tsx
+new file mode 100644
+index 0000000..59e0176
+--- /dev/null
++++ b/tests/fixtures/typescript/jsx-react-native/src/App.tsx
+@@ -0,0 +1,17 @@
++import { label, type Props } from "./util.js";
++
++export function Item<T extends string>({ name, count }: Props<T>) {
++    return (
++        <li className="item" data-count={count!} aria-label={label as string}>
++            {name} &amp; more   text
++            <>
++                <span key={1} {...{ id: "s" }}>{count > 1 ? "many" : <b>one</b>}</span>
++            </>
++            {/* a comment */}
++            <ns:tag attr='single' />
++        </li>
++    );
++}
++
++export const List = (props: { items: string[] }) => <ul>{props.items.map((n) => <Item<string> name={n} count={1} />)}</ul>;
++export const Generic = <T,>(x: T) => x;
+diff --git a/tests/fixtures/typescript/jsx-react-native/src/jsx.d.ts b/tests/fixtures/typescript/jsx-react-native/src/jsx.d.ts
+new file mode 100644
+index 0000000..c39319f
+--- /dev/null
++++ b/tests/fixtures/typescript/jsx-react-native/src/jsx.d.ts
+@@ -0,0 +1,5 @@
++declare namespace JSX {
++    interface IntrinsicElements { [name: string]: any }
++    interface Element {}
++    interface ElementChildrenAttribute { children: {} }
++}
+diff --git a/tests/fixtures/typescript/jsx-react-native/src/util.ts b/tests/fixtures/typescript/jsx-react-native/src/util.ts
+new file mode 100644
+index 0000000..be4c8bc
+--- /dev/null
++++ b/tests/fixtures/typescript/jsx-react-native/src/util.ts
+@@ -0,0 +1,2 @@
++export interface Props<T> { name: T; count: number }
++export const label = "label";
+diff --git a/tests/fixtures/typescript/jsx-react-native/tsconfig.json b/tests/fixtures/typescript/jsx-react-native/tsconfig.json
+new file mode 100644
+index 0000000..5bb7172
+--- /dev/null
++++ b/tests/fixtures/typescript/jsx-react-native/tsconfig.json
+@@ -0,0 +1,4 @@
++{
++  "compilerOptions": { "target": "ES2022", "module": "ESNext", "jsx": "react-native", "isolatedModules": true, "strict": true, "rootDir": "src", "outDir": "dist", "sourceMap": true, "skipLibCheck": true, "types": [] },
++  "include": ["src"]
++}
+-- 
+2.43.0
+

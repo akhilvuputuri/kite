@@ -36,8 +36,11 @@ produce npm's tree.
    TypeScript 6 changed defaults and 7 is out.
 5. **The biggest adoption blocker is registry configuration**: no private or scoped registries, no auth, no
    custom certificate authority. Workspaces and `overrides` come next.
-6. **Seven defects were found**, including one where Kite silently installs fewer files than npm from a
+6. **Nine defects were found**, including one where Kite silently installs fewer files than npm from a
    multi-part gzip tarball.
+7. **`kite build` is Kite's strongest area.** It is about 10 times faster than TypeScript 7's `tsc --noCheck`
+   and about 60 times faster than 5.9 on a 902-file project. Running that real project also exposed two
+   output differences from tsc that the CI fixtures miss.
 
 **Suggested order of work**
 
@@ -164,7 +167,19 @@ is why the baseline's own figures elsewhere in this folder are not identical to 
 | No-op install, medium | 37 | 5.1 | 9.7 | 450 |
 | Fresh resolve, large, metadata cached | 7.2 s, 4.9 GB | 1.8 s, 248 MB | 0.11 s | 11.4 s |
 | Fresh resolve, medium, metadata cached | 1.26 s, 1.06 GB | 0.22 s, 55 MB | 0.03 s | 3.2 s |
-<!-- BUILD-ROW -->
+
+`kite build` on a 902-file TypeScript project (clean build, then a rebuild with nothing changed):
+
+| Tool | Clean | Nothing changed |
+|---|---:|---:|
+| Kite 0.2.0 | 119 | 120 |
+| Kite with the build-record prototype | 146 to 151 | 54 to 59 |
+| `tsc --noCheck` 7.1.1-rc (Go) | 1,205 | 1,173 |
+| `tsc --noCheck` 7.0.2 (Go) | 1,498 | 1,550 |
+| `tsc --noCheck` 5.9.3 | 8,986 | not run |
+
+Kite is about 10 times faster than TypeScript 7 on a clean build and about 60 times faster than 5.9.
+TypeScript 7.0.2's output matched Kite's on all 902 files.
 
 ### Ranked changes
 
@@ -185,7 +200,7 @@ row passed the parity harness against npm and `cargo test` in its prototype form
 | 9 | **`kite fetch`**: fill the store from `package-lock.json` alone | Docker | rebuild after a `package.json`-only change: 0.51 s (medium) and 1.23 s (large) instead of a cold install | S (+65 lines) | only pays off with change 3; without it the same flow takes 8.5 s | `docker-layers/0002` |
 | 10 | **Prefetch transitive metadata speculatively** | cold resolve | 8.1 s to 5.4 s against a local replay server with 50 ms latency | S to M | a wrong guess costs one extra request | `resolve/p6` |
 | 11 | **jemalloc** | no-op | no-op large 128 to 101; warm unchanged | S | adds a C library; skip if the fast path (4) lands, since it removes most of the same time | `warm-noop/p6j` |
-<!-- BUILD-RANK -->
+| 12 | **Skip unchanged files in `kite build`**, using a record kept in Kite's cache | build | nothing changed 120 to 54; one file changed 145 to 64; clean build 119 to 146 (27 ms slower) | M (+384 lines) | relies on file change times, with a content hash for files changed in the same instant | `build/0006` |
 
 Estimated only, not built: starting tarball downloads during resolution (1 to 3 s off a cold install with no
 lockfile).
@@ -202,6 +217,7 @@ lockfile).
 | Fewer link threads | no change; the baseline's "4 threads beat 64" did not reproduce |
 | A hand-written metadata scanner | no change once the typed parse is in |
 | npm's abbreviated metadata | not usable: it lacks `license` and `libc`, and npm 10.9 itself fetches full metadata |
+| Reusing one oxc arena per build thread | 124.1 against 124.0 ms |
 | No marker writes on overlayfs | no change; the link-mode change already removes every store write |
 | Skipping the tree wipe in `ci --omit=dev` | breaks `npm ci` semantics for no gain over change 1 |
 
@@ -216,6 +232,24 @@ lockfile).
   own lockfile format, with none of npm's placement rules to reproduce.
 - **Cold installs on the large fixture.** The remainder is two 40 to 50 MB tarballs that each hold one
   157 MB file, handled on one thread, and `next` starting late in lockfile order.
+
+### `kite build`: coverage and correctness prototypes
+
+These are not speed changes, but they came out of the same lane. All eight commits together pass
+`cargo test`, `harness/build-parity.sh` on all 10 fixtures against tsc 5.9.3, 6.0.3 and 7.0.2, and a
+70-setting `module` by `target` matrix with no mismatches on four tsc versions.
+
+| Change | Result | Verdict | Patch |
+|---|---|---|---|
+| Rewrite `export * as ns` as tsc does when `module` is unset, `es2015` or `es6`; refuse `import source` | matrix mismatches 4 to 0 | adopt | `build/0001` |
+| Pick tsconfig defaults by the installed TypeScript major (5, 6 or 7); with none installed, refuse settings the versions disagree on | each of 14 version fixtures matches its own tsc or is refused | adopt | `build/0002` |
+| oxc 0.158 to 0.162 | no source change, no speed change, binary 370 KB larger; `rust-version` must rise to 1.98 | adopt | `build/0003` |
+| Keep regex flag order and `</script` as written | 897 of 902 files matched tsc before, 902 of 902 after (a defect in 0.2.0, below) | adopt | `build/0004` |
+| Accept namespaces that hold only types | fixtures pass on 5.9, 6 and 7 | adopt | `build/0007` |
+| JSX `preserve` and `react-native` | fixtures pass on 5.9, 6 and 7 | adopt | `build/0008` |
+| `.d.ts` through oxc's isolated declarations | Kite refused exactly the 442 files tsc refuses, and 447 of the other 460 (97.2%) matched tsc | not ready: the other 13 depend on tsc's type checker, so it stays off unless `KITE_EXPERIMENTAL_DTS=1` | `build/0008` |
+
+`rewriteRelativeImportExtensions` was not attempted.
 
 ### Docker recipe for today's Kite
 
@@ -254,12 +288,14 @@ Two facts explain the Docker numbers:
 | # | Defect | Evidence | Fix |
 |---|---|---|---|
 | 1 | **Multi-part gzip tarballs.** Kite reads only the first gzip member (`src/extract.rs:67`): files in later members are silently dropped while the integrity check passes. npm extracts all of them. Kite also accepts trailing garbage that npm rejects. | Reproduced; whether such tarballs exist on the public registry is not known. | The libdeflate prototype matches npm on all 8 edge cases. |
-| 2 | **`export * as ns` with `module` unset, `es2015` or `es6`.** tsc 5.9.3 rewrites it to an import plus an export; Kite passes it through. All CI fixtures use `ESNext`. | Reproduced. | <!-- BUILD-DEFECT --> |
+| 2 | **`export * as ns` with `module` unset, `es2015` or `es6`.** tsc 5.9.3 rewrites it to an import plus an export; Kite passes it through. All CI fixtures use `ESNext`. | Reproduced. | `build/0001` fixes it and adds a `module` by `target` matrix. |
 | 3 | **Silent fallback to copying.** After the first cross-filesystem link error Kite copies every file for the rest of the run and prints nothing (`src/link.rs:58-67`). Any Docker cache mount triggers it. | Reproduced. | Link mode (change 3) prints one notice. |
 | 4 | **Script environment differs from npm.** `npm_config_*` variables are missing, `node-gyp-bin` is not on `PATH`, and the user agent is `kite/0.2.0 linux x64` (`src/run.rs:81-154`). | A `node-gyp rebuild` install script fails with exit 127 under `kite ci`; `only-allow npm` exits 1; `kite run env` exits 1. | Not prototyped. Small. |
 | 5 | **`kite run` never loads configuration** (`src/main.rs:263-316`), so `ignore-scripts` and `script-shell` have no effect on it. | Read in source. | Not prototyped. |
 | 6 | **An empty stray folder in `node_modules`** is removed by npm and kept by Kite. | Found during the warm lane; the unmodified baseline does the same. | Not prototyped. |
-| 7 | **Cosmetic:** `kite install --omit=dev` prints `0 removed` after removing the dev packages, and the usage text for `install` omits `--omit`. | Reproduced. | Not prototyped. |
+| 7 | **Regex literals and `</script` in `kite build`.** oxc's printer sorts regex flags (`/mg` becomes `/gm`) and escapes `</script`; tsc does neither. | 5 of 902 files in a real project differed from tsc. The CI fixtures did not catch it. | `build/0004`. Add a large real project to the build parity run. |
+| 8 | **`displayName` added to `createReactClass({...})` calls** by `kite build`, even in files with no JSX. tsc never does this. | Reproduced with the 0.2.0 binary. | `build/0008` turns the oxc JSX transform off. |
+| 9 | **Cosmetic:** `kite install --omit=dev` prints `0 removed` after removing the dev packages, and the usage text for `install` omits `--omit`. | Reproduced. | Not prototyped. |
 
 Checked and found correct: `--ignore-scripts` with `prepare` matches npm 10.9, and `kite install --omit=dev`
 is a correct prune. One lead is unsettled: npm may skip the implicit `node-gyp` build for a `file:` link
@@ -292,7 +328,8 @@ differently. Details and source references are in `lanes/13-npm-target.md`.
 **TypeScript.** `kite build` matches 5.9.3. TypeScript 6 defaults `rootDir` to the tsconfig folder, turns
 `alwaysStrict` on, and moves the default `target`; Kite refuses `es2025` and `es2026`. TypeScript 7 removes
 `baseUrl` and its `typescript` package no longer exports the compiler API, so the AST-comparison harness must
-keep a 5.9 or 6.x parser. <!-- BUILD-TS -->
+keep a 5.9 or 6.x parser. The build lane prototyped defaults chosen by the installed TypeScript major: with
+it, every version fixture matches its own tsc or is refused (`patches/build/0002`).
 
 ## Benchmark claims to correct
 
@@ -304,6 +341,8 @@ keep a 5.9 or 6.x parser. <!-- BUILD-TS -->
 - Bun converts its lockfile on each cold run in the current setup, which inflates its cold time.
 - The timing method adds about 29 ms to every sample, equally for all tools; it matters now that warm
   installs are under 100 ms.
+- The README's `kite build` comparison ("27 ms vs 1.7 s") does not name the tsc version. It holds against
+  5.9; against TypeScript 7 the gap is about 10 times.
 - Worth adding: pnpm 12 and aube as rows, alternating runs, and the medians with their spread. pnpm's
   5%-or-2 ms gate on every pull request is a good model once the numbers are stable.
 

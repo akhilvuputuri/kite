@@ -1,0 +1,821 @@
+From 37ed32f128ea42ce3e47514512b3bebe45088d66 Mon Sep 17 00:00:00 2001
+From: proto <proto@local>
+Date: Mon, 7 Dec 2026 12:14:08 +0000
+Subject: [PATCH] build: rewrite export * as under module unset/es2015/es6 as
+ tsc does; refuse import source; module x target matrix harness
+
+---
+ harness/matrix/run.mjs                        | 105 ++++++++++++++
+ harness/matrix/src-next/import-source.ts      |   2 +
+ harness/matrix/src-next/lib.ts                |   3 +
+ harness/matrix/src/abstract-class.ts          |   1 +
+ harness/matrix/src/accessor.ts                |   3 +
+ harness/matrix/src/array-holes.ts             |   1 +
+ harness/matrix/src/arrow-this.ts              |   1 +
+ harness/matrix/src/async-gen.ts               |   1 +
+ harness/matrix/src/await-using.ts             |   4 +
+ harness/matrix/src/class-fields.ts            |   9 ++
+ harness/matrix/src/class-private-methods.ts   |   1 +
+ harness/matrix/src/declare-stuff.ts           |   4 +
+ harness/matrix/src/dynamic-import-script.ts   |   2 +
+ harness/matrix/src/dynamic-import.ts          |   2 +
+ harness/matrix/src/export-star-default.ts     |   1 +
+ harness/matrix/src/export-star-ns-mixed.ts    |   3 +
+ harness/matrix/src/export-star-ns.ts          |   1 +
+ harness/matrix/src/export-star-string.ts      |   1 +
+ harness/matrix/src/export-type-star.ts        |   2 +
+ harness/matrix/src/getter-setter.ts           |   1 +
+ harness/matrix/src/hashbang.ts                |   2 +
+ harness/matrix/src/import-attrs-dynamic.ts    |   1 +
+ harness/matrix/src/import-attrs.ts            |   2 +
+ harness/matrix/src/import-defer.ts            |   2 +
+ harness/matrix/src/import-elided.ts           |   2 +
+ harness/matrix/src/import-meta-script.ts      |   1 +
+ harness/matrix/src/import-meta.ts             |   1 +
+ harness/matrix/src/import-type-only.ts        |   3 +
+ harness/matrix/src/label-cont.ts              |   1 +
+ harness/matrix/src/lib.ts                     |   3 +
+ harness/matrix/src/modern-ops.ts              |   5 +
+ harness/matrix/src/new-target.ts              |   1 +
+ harness/matrix/src/object-spread.ts           |   1 +
+ harness/matrix/src/optional-catch.ts          |   1 +
+ harness/matrix/src/overloads.ts               |   3 +
+ harness/matrix/src/regex-v.ts                 |   2 +
+ harness/matrix/src/satisfies.ts               |   3 +
+ harness/matrix/src/script-plain.ts            |   2 +
+ harness/matrix/src/static-block.ts            |   4 +
+ harness/matrix/src/string-names.ts            |   3 +
+ harness/matrix/src/tla-for-await.ts           |   2 +
+ harness/matrix/src/tla.ts                     |   2 +
+ harness/matrix/src/type-only.ts               |   2 +
+ harness/matrix/src/using.ts                   |   4 +
+ src/transpile.rs                              | 130 ++++++++++++++++++
+ src/tsconfig.rs                               |   1 +
+ .../export-star-es2015/package.json           |   1 +
+ .../export-star-es2015/src/index.ts           |   6 +
+ .../typescript/export-star-es2015/src/lib.ts  |   3 +
+ .../export-star-es2015/src/other.ts           |   4 +
+ .../export-star-es2015/tsconfig.json          |  12 ++
+ 51 files changed, 358 insertions(+)
+ create mode 100644 harness/matrix/run.mjs
+ create mode 100644 harness/matrix/src-next/import-source.ts
+ create mode 100644 harness/matrix/src-next/lib.ts
+ create mode 100644 harness/matrix/src/abstract-class.ts
+ create mode 100644 harness/matrix/src/accessor.ts
+ create mode 100644 harness/matrix/src/array-holes.ts
+ create mode 100644 harness/matrix/src/arrow-this.ts
+ create mode 100644 harness/matrix/src/async-gen.ts
+ create mode 100644 harness/matrix/src/await-using.ts
+ create mode 100644 harness/matrix/src/class-fields.ts
+ create mode 100644 harness/matrix/src/class-private-methods.ts
+ create mode 100644 harness/matrix/src/declare-stuff.ts
+ create mode 100644 harness/matrix/src/dynamic-import-script.ts
+ create mode 100644 harness/matrix/src/dynamic-import.ts
+ create mode 100644 harness/matrix/src/export-star-default.ts
+ create mode 100644 harness/matrix/src/export-star-ns-mixed.ts
+ create mode 100644 harness/matrix/src/export-star-ns.ts
+ create mode 100644 harness/matrix/src/export-star-string.ts
+ create mode 100644 harness/matrix/src/export-type-star.ts
+ create mode 100644 harness/matrix/src/getter-setter.ts
+ create mode 100644 harness/matrix/src/hashbang.ts
+ create mode 100644 harness/matrix/src/import-attrs-dynamic.ts
+ create mode 100644 harness/matrix/src/import-attrs.ts
+ create mode 100644 harness/matrix/src/import-defer.ts
+ create mode 100644 harness/matrix/src/import-elided.ts
+ create mode 100644 harness/matrix/src/import-meta-script.ts
+ create mode 100644 harness/matrix/src/import-meta.ts
+ create mode 100644 harness/matrix/src/import-type-only.ts
+ create mode 100644 harness/matrix/src/label-cont.ts
+ create mode 100644 harness/matrix/src/lib.ts
+ create mode 100644 harness/matrix/src/modern-ops.ts
+ create mode 100644 harness/matrix/src/new-target.ts
+ create mode 100644 harness/matrix/src/object-spread.ts
+ create mode 100644 harness/matrix/src/optional-catch.ts
+ create mode 100644 harness/matrix/src/overloads.ts
+ create mode 100644 harness/matrix/src/regex-v.ts
+ create mode 100644 harness/matrix/src/satisfies.ts
+ create mode 100644 harness/matrix/src/script-plain.ts
+ create mode 100644 harness/matrix/src/static-block.ts
+ create mode 100644 harness/matrix/src/string-names.ts
+ create mode 100644 harness/matrix/src/tla-for-await.ts
+ create mode 100644 harness/matrix/src/tla.ts
+ create mode 100644 harness/matrix/src/type-only.ts
+ create mode 100644 harness/matrix/src/using.ts
+ create mode 100644 tests/fixtures/typescript/export-star-es2015/package.json
+ create mode 100644 tests/fixtures/typescript/export-star-es2015/src/index.ts
+ create mode 100644 tests/fixtures/typescript/export-star-es2015/src/lib.ts
+ create mode 100644 tests/fixtures/typescript/export-star-es2015/src/other.ts
+ create mode 100644 tests/fixtures/typescript/export-star-es2015/tsconfig.json
+
+diff --git a/harness/matrix/run.mjs b/harness/matrix/run.mjs
+new file mode 100644
+index 0000000..6cd814a
+--- /dev/null
++++ b/harness/matrix/run.mjs
+@@ -0,0 +1,105 @@
++// Compiles harness/matrix/src under every `module` x `target` setting with one tsc and with
++// kite build, and compares each output file by syntax tree (harness/ast-diff.mjs).
++//
++//   node harness/matrix/run.mjs --tsc <tsc-bin> --kite <kite-bin> --parser <dir> --work <dir>
++//        [--modules a,b] [--targets a,b] [--json out.json] [--src dir] [--extra '{"k":v}']
++//
++// <dir> given to --parser must hold node_modules/typescript with the classic JS API (5.x/6.x).
++// A file kite refuses is reported as such and removed from kite's copy, and the build is rerun.
++import { spawnSync } from "node:child_process";
++import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
++import { dirname, join, relative, resolve } from "node:path";
++import { fileURLToPath } from "node:url";
++
++const here = dirname(fileURLToPath(import.meta.url));
++const arg = (name, fallback) => {
++  const i = process.argv.indexOf(`--${name}`);
++  return i < 0 ? fallback : process.argv[i + 1];
++};
++const tsc = resolve(arg("tsc"));
++const kite = resolve(arg("kite"));
++const parser = resolve(arg("parser"));
++const work = resolve(arg("work"));
++const srcDir = resolve(arg("src", join(here, "src")));
++const extra = JSON.parse(arg("extra", "{}"));
++const ALL_MODULES = ["unset", "es2015", "es6", "es2020", "es2022", "esnext", "node16", "node18", "node20", "nodenext"];
++const ALL_TARGETS = ["unset", "es2022", "es2023", "es2024", "es2025", "es2026", "esnext"];
++const modules = arg("modules", ALL_MODULES.join(",")).split(",");
++const targets = arg("targets", ALL_TARGETS.join(",")).split(",");
++
++const results = [];
++for (const module of modules) {
++  for (const target of targets) {
++    const tag = `m-${module}_t-${target}`;
++    const base = join(work, tag);
++    rmSync(base, { recursive: true, force: true });
++    const compilerOptions = { isolatedModules: true, strict: true, outDir: "dist", rootDir: "src", skipLibCheck: true, types: [], ...extra };
++    if (module !== "unset") compilerOptions.module = module;
++    if (target !== "unset") compilerOptions.target = target;
++    for (const tool of ["tsc", "kite"]) {
++      const dir = join(base, tool);
++      mkdirSync(dir, { recursive: true });
++      cpSync(srcDir, join(dir, "src"), { recursive: true });
++      writeFileSync(join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions, include: ["src"] }, null, 2));
++      writeFileSync(join(dir, "package.json"), JSON.stringify({ type: "module" }));
++    }
++    const t = spawnSync(tsc, ["-p", "."], { cwd: join(base, "tsc"), encoding: "utf8" });
++    const errors = {};
++    for (const line of (t.stdout + t.stderr).split("\n")) {
++      const m = line.match(/^(src\/[^(]+)\(\d+,\d+\): error (TS\d+)/) || line.match(/^(src\/\S+?):\d+:\d+ - error (TS\d+)/);
++      if (m) (errors[m[1]] ??= new Set()).add(m[2]);
++      else if (/error TS\d+/.test(line)) (errors["(config)"] ??= new Set()).add(line.match(/error (TS\d+)/)[1]);
++    }
++    const refused = {};
++    let configRefusal = null;
++    for (let attempt = 0; attempt < 60; attempt++) {
++      const k = spawnSync(kite, ["--quiet", "build"], { cwd: join(base, "kite"), encoding: "utf8" });
++      if (k.status === 0) break;
++      const text = (k.stderr + k.stdout).trim();
++      const m = text.match(/(\/\S+?\.(?:m|c)?tsx?)(?::\d+)?: (.*)/);
++      if (!m || !m[1].includes("/src/") || !existsSync(m[1])) { configRefusal = text.split("\n")[0]; break; }
++      const file = relative(join(base, "kite"), m[1]);
++      refused[file] = m[2].replace(/\. kite build only compiles.*/, "").slice(0, 160);
++      rmSync(m[1]);
++    }
++    const files = readdirSync(srcDir).filter((f) => /\.m?ts$/.test(f) && !/\.d\.m?ts$/.test(f)).sort();
++    const row = { module, target, tscErrors: Object.fromEntries(Object.entries(errors).map(([k, v]) => [k, [...v]])), configRefusal, files: {} };
++    let diffs = {};
++    if (!configRefusal) {
++      // Compare only what kite wrote: drop tsc's outputs for refused sources from a copy.
++      const tscDist = join(base, "tsc", "dist"), kiteDist = join(base, "kite", "dist");
++      if (existsSync(tscDist) && existsSync(kiteDist)) {
++        const cmp = join(base, "tsc-cmp");
++        cpSync(tscDist, cmp, { recursive: true });
++        for (const file of Object.keys(refused)) rmSync(join(cmp, file.replace(/^src\//, "").replace(/\.ts$/, ".js").replace(/\.mts$/, ".mjs")), { force: true });
++        const d = spawnSync("node", [join(here, "..", "ast-diff.mjs"), cmp, kiteDist], { cwd: parser, encoding: "utf8" });
++        let current = null;
++        for (const line of d.stdout.split("\n")) {
++          const f = line.match(/^- (.*)$/);
++          if (f) current = f[1];
++          else if (current && line.trim()) { diffs[current] = line.trim().slice(0, 300); current = null; }
++        }
++      }
++    }
++    for (const f of files) {
++      const src = `src/${f}`;
++      const out = f.replace(/\.ts$/, ".js").replace(/\.mts$/, ".mjs");
++      let status;
++      if (configRefusal) status = "config-refused";
++      else if (refused[src]) status = "kite-refuses";
++      else if (diffs[out]) status = "DIFFERS";
++      else status = "same";
++      row.files[f] = { status, why: refused[src] ?? diffs[out], tscErrors: row.tscErrors[src] };
++    }
++    results.push(row);
++    const counts = {};
++    for (const v of Object.values(row.files)) counts[v.status] = (counts[v.status] ?? 0) + 1;
++    console.log(`${tag}: ${JSON.stringify(counts)}${configRefusal ? "  " + configRefusal.slice(0, 140) : ""}`);
++  }
++}
++const json = arg("json");
++if (json) writeFileSync(json, JSON.stringify(results, null, 1));
++const bad = results.flatMap((r) => Object.entries(r.files).filter(([, v]) => v.status === "DIFFERS").map(([f, v]) => `${r.module}/${r.target} ${f}: ${v.why}${v.tscErrors ? "  [tsc errors " + v.tscErrors.join(",") + "]" : ""}`));
++console.log(`\n${bad.length} mismatches`);
++for (const b of bad) console.log(`  ${b}`);
++process.exit(bad.length ? 1 : 0);
+diff --git a/harness/matrix/src-next/import-source.ts b/harness/matrix/src-next/import-source.ts
+new file mode 100644
+index 0000000..db6a0de
+--- /dev/null
++++ b/harness/matrix/src-next/import-source.ts
+@@ -0,0 +1,2 @@
++import source s from "./lib.js";
++export { s };
+diff --git a/harness/matrix/src-next/lib.ts b/harness/matrix/src-next/lib.ts
+new file mode 100644
+index 0000000..232ee85
+--- /dev/null
++++ b/harness/matrix/src-next/lib.ts
+@@ -0,0 +1,3 @@
++export const a = 1;
++export default 2;
++export type T = number;
+diff --git a/harness/matrix/src/abstract-class.ts b/harness/matrix/src/abstract-class.ts
+new file mode 100644
+index 0000000..4d558a0
+--- /dev/null
++++ b/harness/matrix/src/abstract-class.ts
+@@ -0,0 +1 @@
++export abstract class B { abstract m(): void; protected x = 1; private readonly y?: number; override toString() { return ""; } }
+diff --git a/harness/matrix/src/accessor.ts b/harness/matrix/src/accessor.ts
+new file mode 100644
+index 0000000..eb82f1f
+--- /dev/null
++++ b/harness/matrix/src/accessor.ts
+@@ -0,0 +1,3 @@
++export class C {
++    accessor x = 1;
++}
+diff --git a/harness/matrix/src/array-holes.ts b/harness/matrix/src/array-holes.ts
+new file mode 100644
+index 0000000..b80d1b8
+--- /dev/null
++++ b/harness/matrix/src/array-holes.ts
+@@ -0,0 +1 @@
++export const h = [1, , 3];
+diff --git a/harness/matrix/src/arrow-this.ts b/harness/matrix/src/arrow-this.ts
+new file mode 100644
+index 0000000..2694ece
+--- /dev/null
++++ b/harness/matrix/src/arrow-this.ts
+@@ -0,0 +1 @@
++export class K { v = 1; m() { return () => this.v; } }
+diff --git a/harness/matrix/src/async-gen.ts b/harness/matrix/src/async-gen.ts
+new file mode 100644
+index 0000000..ec26775
+--- /dev/null
++++ b/harness/matrix/src/async-gen.ts
+@@ -0,0 +1 @@
++export async function* g() { yield await 1; }
+diff --git a/harness/matrix/src/await-using.ts b/harness/matrix/src/await-using.ts
+new file mode 100644
+index 0000000..36f1674
+--- /dev/null
++++ b/harness/matrix/src/await-using.ts
+@@ -0,0 +1,4 @@
++export async function f() {
++    await using a = null;
++    return a;
++}
+diff --git a/harness/matrix/src/class-fields.ts b/harness/matrix/src/class-fields.ts
+new file mode 100644
+index 0000000..39ce385
+--- /dev/null
++++ b/harness/matrix/src/class-fields.ts
+@@ -0,0 +1,9 @@
++export class A {
++    x: number | undefined;
++    y = 1;
++    declare z: number;
++    #p = 2;
++    static s = 3;
++    has(o: object) { return #p in o; }
++    constructor(public q: number) {}
++}
+diff --git a/harness/matrix/src/class-private-methods.ts b/harness/matrix/src/class-private-methods.ts
+new file mode 100644
+index 0000000..aed4a0a
+--- /dev/null
++++ b/harness/matrix/src/class-private-methods.ts
+@@ -0,0 +1 @@
++export class P { #m() { return 1; } static #s = 2; get #g() { return 3; } call() { return this.#m() + P.#s + this.#g; } }
+diff --git a/harness/matrix/src/declare-stuff.ts b/harness/matrix/src/declare-stuff.ts
+new file mode 100644
+index 0000000..1f378cb
+--- /dev/null
++++ b/harness/matrix/src/declare-stuff.ts
+@@ -0,0 +1,4 @@
++declare global { interface Window { k: number } }
++declare module "./lib.js" { interface X {} }
++declare const g: number;
++export const v = typeof g;
+diff --git a/harness/matrix/src/dynamic-import-script.ts b/harness/matrix/src/dynamic-import-script.ts
+new file mode 100644
+index 0000000..d344fa6
+--- /dev/null
++++ b/harness/matrix/src/dynamic-import-script.ts
+@@ -0,0 +1,2 @@
++const l = () => import("./lib.js");
++l();
+diff --git a/harness/matrix/src/dynamic-import.ts b/harness/matrix/src/dynamic-import.ts
+new file mode 100644
+index 0000000..bfc1a66
+--- /dev/null
++++ b/harness/matrix/src/dynamic-import.ts
+@@ -0,0 +1,2 @@
++export const l = () => import("./lib.js");
++export const m = (n: string) => import(n);
+diff --git a/harness/matrix/src/export-star-default.ts b/harness/matrix/src/export-star-default.ts
+new file mode 100644
+index 0000000..9932a3d
+--- /dev/null
++++ b/harness/matrix/src/export-star-default.ts
+@@ -0,0 +1 @@
++export * as default from "./lib.js";
+diff --git a/harness/matrix/src/export-star-ns-mixed.ts b/harness/matrix/src/export-star-ns-mixed.ts
+new file mode 100644
+index 0000000..ebe346b
+--- /dev/null
++++ b/harness/matrix/src/export-star-ns-mixed.ts
+@@ -0,0 +1,3 @@
++export * as ns from "./lib.js";
++export * from "./lib.js";
++export const b = 1;
+diff --git a/harness/matrix/src/export-star-ns.ts b/harness/matrix/src/export-star-ns.ts
+new file mode 100644
+index 0000000..3860757
+--- /dev/null
++++ b/harness/matrix/src/export-star-ns.ts
+@@ -0,0 +1 @@
++export * as ns from "./lib.js";
+diff --git a/harness/matrix/src/export-star-string.ts b/harness/matrix/src/export-star-string.ts
+new file mode 100644
+index 0000000..1686820
+--- /dev/null
++++ b/harness/matrix/src/export-star-string.ts
+@@ -0,0 +1 @@
++export * as "string name" from "./lib.js";
+diff --git a/harness/matrix/src/export-type-star.ts b/harness/matrix/src/export-type-star.ts
+new file mode 100644
+index 0000000..dd9f1cb
+--- /dev/null
++++ b/harness/matrix/src/export-type-star.ts
+@@ -0,0 +1,2 @@
++export type * from "./lib.js";
++export type * as nsType from "./lib.js";
+diff --git a/harness/matrix/src/getter-setter.ts b/harness/matrix/src/getter-setter.ts
+new file mode 100644
+index 0000000..248ec33
+--- /dev/null
++++ b/harness/matrix/src/getter-setter.ts
+@@ -0,0 +1 @@
++export const o = { get a() { return 1; }, set a(_v: number) {}, ["c" + 1]: 2, m() { return super.toString(); } };
+diff --git a/harness/matrix/src/hashbang.ts b/harness/matrix/src/hashbang.ts
+new file mode 100644
+index 0000000..49341a1
+--- /dev/null
++++ b/harness/matrix/src/hashbang.ts
+@@ -0,0 +1,2 @@
++#!/usr/bin/env node
++export const h = 1;
+diff --git a/harness/matrix/src/import-attrs-dynamic.ts b/harness/matrix/src/import-attrs-dynamic.ts
+new file mode 100644
+index 0000000..2ee04fd
+--- /dev/null
++++ b/harness/matrix/src/import-attrs-dynamic.ts
+@@ -0,0 +1 @@
++export const l = () => import("./lib.js", { with: { type: "javascript" } });
+diff --git a/harness/matrix/src/import-attrs.ts b/harness/matrix/src/import-attrs.ts
+new file mode 100644
+index 0000000..208ff01
+--- /dev/null
++++ b/harness/matrix/src/import-attrs.ts
+@@ -0,0 +1,2 @@
++import { a } from "./lib.js" with { type: "javascript" };
++export { a };
+diff --git a/harness/matrix/src/import-defer.ts b/harness/matrix/src/import-defer.ts
+new file mode 100644
+index 0000000..4ee95d0
+--- /dev/null
++++ b/harness/matrix/src/import-defer.ts
+@@ -0,0 +1,2 @@
++import defer * as ns from "./lib.js";
++export const v = () => ns.a;
+diff --git a/harness/matrix/src/import-elided.ts b/harness/matrix/src/import-elided.ts
+new file mode 100644
+index 0000000..9d220d8
+--- /dev/null
++++ b/harness/matrix/src/import-elided.ts
+@@ -0,0 +1,2 @@
++import { T } from "./lib.js";
++export const v: T = 1;
+diff --git a/harness/matrix/src/import-meta-script.ts b/harness/matrix/src/import-meta-script.ts
+new file mode 100644
+index 0000000..d9536a6
+--- /dev/null
++++ b/harness/matrix/src/import-meta-script.ts
+@@ -0,0 +1 @@
++console.log(import.meta.url);
+diff --git a/harness/matrix/src/import-meta.ts b/harness/matrix/src/import-meta.ts
+new file mode 100644
+index 0000000..8197fae
+--- /dev/null
++++ b/harness/matrix/src/import-meta.ts
+@@ -0,0 +1 @@
++export const u = import.meta.url;
+diff --git a/harness/matrix/src/import-type-only.ts b/harness/matrix/src/import-type-only.ts
+new file mode 100644
+index 0000000..38c3b9d
+--- /dev/null
++++ b/harness/matrix/src/import-type-only.ts
+@@ -0,0 +1,3 @@
++import { type T } from "./lib.js";
++import type D from "./lib.js";
++export const v: T | typeof D = 1;
+diff --git a/harness/matrix/src/label-cont.ts b/harness/matrix/src/label-cont.ts
+new file mode 100644
+index 0000000..5cb30e6
+--- /dev/null
++++ b/harness/matrix/src/label-cont.ts
+@@ -0,0 +1 @@
++export function f() { outer: for (const a of [1]) { for (const b of [2]) { if (a) continue outer; void b; } } }
+diff --git a/harness/matrix/src/lib.ts b/harness/matrix/src/lib.ts
+new file mode 100644
+index 0000000..232ee85
+--- /dev/null
++++ b/harness/matrix/src/lib.ts
+@@ -0,0 +1,3 @@
++export const a = 1;
++export default 2;
++export type T = number;
+diff --git a/harness/matrix/src/modern-ops.ts b/harness/matrix/src/modern-ops.ts
+new file mode 100644
+index 0000000..a9eaa48
+--- /dev/null
++++ b/harness/matrix/src/modern-ops.ts
+@@ -0,0 +1,5 @@
++export const f = (o: { a?: { b?: number } }, n: number | null) => {
++    let x = o.a?.b ?? 0;
++    x ||= 1; x &&= 2; x ??= 3;
++    return [x, n ?? 1, 2 ** 3, 1_000n];
++};
+diff --git a/harness/matrix/src/new-target.ts b/harness/matrix/src/new-target.ts
+new file mode 100644
+index 0000000..c5f1de2
+--- /dev/null
++++ b/harness/matrix/src/new-target.ts
+@@ -0,0 +1 @@
++export function F(this: unknown) { return new.target; }
+diff --git a/harness/matrix/src/object-spread.ts b/harness/matrix/src/object-spread.ts
+new file mode 100644
+index 0000000..8b2ac77
+--- /dev/null
++++ b/harness/matrix/src/object-spread.ts
+@@ -0,0 +1 @@
++export const f = ({ a, ...rest }: { a: number; b: number }) => ({ ...rest, a });
+diff --git a/harness/matrix/src/optional-catch.ts b/harness/matrix/src/optional-catch.ts
+new file mode 100644
+index 0000000..d09ac22
+--- /dev/null
++++ b/harness/matrix/src/optional-catch.ts
+@@ -0,0 +1 @@
++export function f() { try { return 1; } catch { return 2; } }
+diff --git a/harness/matrix/src/overloads.ts b/harness/matrix/src/overloads.ts
+new file mode 100644
+index 0000000..5340bd7
+--- /dev/null
++++ b/harness/matrix/src/overloads.ts
+@@ -0,0 +1,3 @@
++export function o(a: string): string;
++export function o(a: number): number;
++export function o(a: unknown) { return a; }
+diff --git a/harness/matrix/src/regex-v.ts b/harness/matrix/src/regex-v.ts
+new file mode 100644
+index 0000000..77c26df
+--- /dev/null
++++ b/harness/matrix/src/regex-v.ts
+@@ -0,0 +1,2 @@
++export const r = /[\p{L}--[a-z]]/v;
++export const d = /(?<y>a)|(?<y>b)/;
+diff --git a/harness/matrix/src/satisfies.ts b/harness/matrix/src/satisfies.ts
+new file mode 100644
+index 0000000..ae49f5b
+--- /dev/null
++++ b/harness/matrix/src/satisfies.ts
+@@ -0,0 +1,3 @@
++export const s = { a: 1 } satisfies Record<string, number>;
++export const n = 1!;
++export const c = <number>(2 as unknown);
+diff --git a/harness/matrix/src/script-plain.ts b/harness/matrix/src/script-plain.ts
+new file mode 100644
+index 0000000..6a0fc7c
+--- /dev/null
++++ b/harness/matrix/src/script-plain.ts
+@@ -0,0 +1,2 @@
++const s = 1;
++console.log(s);
+diff --git a/harness/matrix/src/static-block.ts b/harness/matrix/src/static-block.ts
+new file mode 100644
+index 0000000..347660a
+--- /dev/null
++++ b/harness/matrix/src/static-block.ts
+@@ -0,0 +1,4 @@
++export class C {
++    static x = 1;
++    static { C.x = 2; }
++}
+diff --git a/harness/matrix/src/string-names.ts b/harness/matrix/src/string-names.ts
+new file mode 100644
+index 0000000..eed59b3
+--- /dev/null
++++ b/harness/matrix/src/string-names.ts
+@@ -0,0 +1,3 @@
++const x = 1;
++export { x as "a-b" };
++export { a as "c d" } from "./lib.js";
+diff --git a/harness/matrix/src/tla-for-await.ts b/harness/matrix/src/tla-for-await.ts
+new file mode 100644
+index 0000000..713292e
+--- /dev/null
++++ b/harness/matrix/src/tla-for-await.ts
+@@ -0,0 +1,2 @@
++for await (const x of [Promise.resolve(1)]) console.log(x);
++export {};
+diff --git a/harness/matrix/src/tla.ts b/harness/matrix/src/tla.ts
+new file mode 100644
+index 0000000..cd4e276
+--- /dev/null
++++ b/harness/matrix/src/tla.ts
+@@ -0,0 +1,2 @@
++await Promise.resolve(1);
++export {};
+diff --git a/harness/matrix/src/type-only.ts b/harness/matrix/src/type-only.ts
+new file mode 100644
+index 0000000..0530202
+--- /dev/null
++++ b/harness/matrix/src/type-only.ts
+@@ -0,0 +1,2 @@
++export type U = string;
++export interface I { a: number }
+diff --git a/harness/matrix/src/using.ts b/harness/matrix/src/using.ts
+new file mode 100644
+index 0000000..63a63e8
+--- /dev/null
++++ b/harness/matrix/src/using.ts
+@@ -0,0 +1,4 @@
++export function f() {
++    using a = null;
++    return a;
++}
+diff --git a/src/transpile.rs b/src/transpile.rs
+index 9fd98ca..141b7b3 100644
+--- a/src/transpile.rs
++++ b/src/transpile.rs
+@@ -54,6 +54,9 @@ pub struct Options {
+     pub source_maps: SourceMaps,
+     /// `inlineSources`: the map carries the TypeScript source.
+     pub inline_sources: bool,
++    /// `module` is unset, `es2015` or `es6` as written in the config: tsc rewrites
++    /// `export * as ns from "x"` into an import and a named export there.
++    pub es2015_module: bool,
+ }
+ 
+ /// One compiled file, before it knows where it will be written.
+@@ -207,6 +210,10 @@ impl<'a> Visit<'a> for Scan {
+     }
+ 
+     fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
++        if it.phase == Some(oxc::ast::ast::ImportPhase::Source) {
++            // tsc 5.9 and 6 cannot parse it; 7.1 keeps it.
++            self.refuse(it.span, "an `import source` declaration");
++        }
+         self.names(it.span, it.source.value.as_str(), !it.import_kind.is_type());
+         walk::walk_import_declaration(self, it);
+     }
+@@ -324,6 +331,102 @@ fn exported_declared_value(program: &Program, scoping: &Scoping) -> Option<Span>
+     None
+ }
+ 
++/// Whether `word` occurs in `source` as a whole identifier-like token.
++fn mentions(source: &str, word: &str) -> bool {
++    let is_part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
++    source.match_indices(word).any(|(at, _)| {
++        !source[..at].chars().next_back().is_some_and(is_part)
++            && !source[at + word.len()..].chars().next().is_some_and(is_part)
++    })
++}
++
++/// tsc's ES2015 module transform (`esnextAnd2015.ts`, `visitExportDeclaration`): with `module`
++/// unset or ES2015, `export * as ns from "x"` becomes `import * as ns_1 from "x"; export { ns_1
++/// as ns };` (`export default default_1` for `as default`, a temporary `_a` for a string name).
++/// tsc picks the first name no identifier in the file uses; a file that already mentions the
++/// name tsc would try first is refused rather than guessed at. Returns the offending span.
++fn rewrite_export_star_as<'a>(allocator: &'a Allocator, program: &mut Program<'a>, source: &str) -> Result<(), Span> {
++    use oxc::allocator::{TakeIn, Vec as ArenaVec};
++    use oxc::ast::builder::AstBuilder;
++    use oxc::ast::ast::{
++        BindingIdentifier, ExportSpecifier, IdentifierReference, ImportDeclarationSpecifier, ImportOrExportKind,
++    };
++    if !program
++        .body
++        .iter()
++        .any(|s| matches!(s, Statement::ExportAllDeclaration(e) if e.exported.is_some()))
++    {
++        return Ok(());
++    }
++    let ast = AstBuilder::new(allocator);
++    let mut temps = 0u8;
++    let body = program.body.take_in(&allocator);
++    let mut out = ArenaVec::with_capacity_in(body.len() + 1, &allocator);
++    for statement in body {
++        let Statement::ExportAllDeclaration(mut export) = statement else {
++            out.push(statement);
++            continue;
++        };
++        let Some(exported) = export.exported.take() else {
++            out.push(Statement::ExportAllDeclaration(export));
++            continue;
++        };
++        let span = export.span;
++        let local = match &exported {
++            ModuleExportName::StringLiteral(_) => {
++                if temps >= 26 {
++                    return Err(span);
++                }
++                let name = format!("_{}", (b'a' + temps) as char);
++                temps += 1;
++                name
++            }
++            other => format!("{}_1", other.name()),
++        };
++        if mentions(source, &local) {
++            return Err(span);
++        }
++        let local: &'a str = allocator.alloc_str(&local);
++        let namespace = ImportDeclarationSpecifier::new_import_namespace_specifier(
++            span,
++            BindingIdentifier::new(span, local, &ast),
++            &ast,
++        );
++        let mut specifiers = ArenaVec::with_capacity_in(1, &allocator);
++        specifiers.push(namespace);
++        out.push(Statement::new_import_declaration(
++            span,
++            Some(specifiers),
++            export.source.take_in(&allocator),
++            None,
++            export.with_clause.take(),
++            ImportOrExportKind::Value,
++            &ast,
++        ));
++        let is_default = matches!(&exported, ModuleExportName::IdentifierName(n) if n.name == "default");
++        if is_default {
++            out.push(Statement::new_export_default_declaration(
++                span,
++                oxc::ast::ast::ExportDefaultDeclarationKind::new_identifier(span, local, &ast),
++                &ast,
++            ));
++        } else {
++            let specifier = ExportSpecifier::new(
++                span,
++                ModuleExportName::IdentifierReference(IdentifierReference::new(span, local, &ast)),
++                exported,
++                ImportOrExportKind::Value,
++                &ast,
++            );
++            let mut list = ArenaVec::with_capacity_in(1, &allocator);
++            list.push(specifier);
++            out.push(Statement::new_export_named_declaration(span, list, ImportOrExportKind::Value, &ast));
++        }
++    }
++    program.body = out;
++    Ok(())
++}
++
+ /// The targets of the `/// <reference path="..." />` lines that open a file.
+ fn reference_paths(source: &str) -> Vec<String> {
+     let mut found = Vec::new();
+@@ -434,6 +537,14 @@ pub fn transpile(path: &Path, source: &str, options: Options) -> Result<Output,
+     if let Some(error) = transformed.diagnostics.first() {
+         return Err(format!("{shown}: {error}"));
+     }
++    if options.es2015_module
++        && let Err(span) = rewrite_export_star_as(&allocator, &mut program, source)
++    {
++        return Err(refusal(
++            span,
++            "an `export * as` whose rewritten name tsc would choose differently (the file already uses it)",
++        ));
++    }
+     let still_module_syntax = program.body.iter().any(is_module_statement);
+ 
+     let print = CodegenOptions {
+@@ -515,6 +626,7 @@ mod tests {
+         remove_comments: false,
+         source_maps: SourceMaps::None,
+         inline_sources: false,
++        es2015_module: false,
+     };
+     const LOOSE: Options = Options {
+         verbatim_module_syntax: false,
+@@ -698,6 +810,24 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn export_star_as_is_rewritten_under_es2015_modules() {
++        let es2015 = Options { es2015_module: true, ..LOOSE };
++        let source = "export * as ns from \"./a.js\";\nexport * as default from \"./b.js\";\nexport * as \"s n\" from \"./c.js\" with { type: \"x\" };\nexport * from \"./d.js\";\n";
++        let out = compile(source, es2015).unwrap().code;
++        assert_eq!(
++            out,
++            "import * as ns_1 from \"./a.js\";\nexport { ns_1 as ns };\nimport * as default_1 from \"./b.js\";\nexport default default_1;\nimport * as _a from \"./c.js\" with { type: \"x\" };\nexport { _a as \"s n\" };\nexport * from \"./d.js\";\n"
++        );
++        // Untouched under later module settings.
++        assert!(compile(source, LOOSE).unwrap().code.starts_with("export * as ns from"));
++        // A name tsc would have to skip is refused, not guessed.
++        let error = compile("export * as ns from \"./a.js\";\nexport const ns_1 = 1;\n", es2015).unwrap_err();
++        assert!(error.contains("export * as"), "{error}");
++        let error = compile("import source s from \"./a.js\";\nexport { s };\n", LOOSE).unwrap_err();
++        assert!(error.contains("import source"), "{error}");
++    }
++
+     #[test]
+     fn syntax_errors_and_jsx_are_reported() {
+         assert!(compile("export const = ;\n", LOOSE).is_err());
+diff --git a/src/tsconfig.rs b/src/tsconfig.rs
+index 5a55f11..9ab751c 100644
+--- a/src/tsconfig.rs
++++ b/src/tsconfig.rs
+@@ -528,6 +528,7 @@ pub fn load_project(config: &Path, skip_declarations: bool) -> Result<Project, S
+             remove_comments: flag("removeComments"),
+             source_maps,
+             inline_sources: flag("inlineSources"),
++            es2015_module: ["es2015", "es6"].contains(&module.as_str()),
+         },
+         node_modules_format,
+         auto_detection: detection == "auto",
+diff --git a/tests/fixtures/typescript/export-star-es2015/package.json b/tests/fixtures/typescript/export-star-es2015/package.json
+new file mode 100644
+index 0000000..5ffd980
+--- /dev/null
++++ b/tests/fixtures/typescript/export-star-es2015/package.json
+@@ -0,0 +1 @@
++{ "type": "module" }
+diff --git a/tests/fixtures/typescript/export-star-es2015/src/index.ts b/tests/fixtures/typescript/export-star-es2015/src/index.ts
+new file mode 100644
+index 0000000..6a9d0e6
+--- /dev/null
++++ b/tests/fixtures/typescript/export-star-es2015/src/index.ts
+@@ -0,0 +1,6 @@
++// Each form tsc rewrites at module ES2015.
++export * as ns from "./lib.js";
++export * as default from "./lib.js";
++export * from "./lib.js";
++export type * as types from "./lib.js";
++export const b: number = 1;
+diff --git a/tests/fixtures/typescript/export-star-es2015/src/lib.ts b/tests/fixtures/typescript/export-star-es2015/src/lib.ts
+new file mode 100644
+index 0000000..232ee85
+--- /dev/null
++++ b/tests/fixtures/typescript/export-star-es2015/src/lib.ts
+@@ -0,0 +1,3 @@
++export const a = 1;
++export default 2;
++export type T = number;
+diff --git a/tests/fixtures/typescript/export-star-es2015/src/other.ts b/tests/fixtures/typescript/export-star-es2015/src/other.ts
+new file mode 100644
+index 0000000..3ed08d3
+--- /dev/null
++++ b/tests/fixtures/typescript/export-star-es2015/src/other.ts
+@@ -0,0 +1,4 @@
++/** The rewritten names are per file. */
++export * as ns from "./lib.js";
++export * as index from "./index.js";
++export * as default from "./index.js";
+diff --git a/tests/fixtures/typescript/export-star-es2015/tsconfig.json b/tests/fixtures/typescript/export-star-es2015/tsconfig.json
+new file mode 100644
+index 0000000..8750576
+--- /dev/null
++++ b/tests/fixtures/typescript/export-star-es2015/tsconfig.json
+@@ -0,0 +1,12 @@
++{
++  // No "module": tsc 5.9 then emits ES2015 modules and rewrites `export * as`.
++  "compilerOptions": {
++    "target": "ES2022",
++    "isolatedModules": true,
++    "strict": true,
++    "rootDir": "src",
++    "outDir": "dist",
++    "sourceMap": true
++  },
++  "include": ["src"]
++}
+-- 
+2.43.0
+

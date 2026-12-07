@@ -1,0 +1,218 @@
+From a8e836fc1ea6f629b8c99c1d0c3f902633f91e73 Mon Sep 17 00:00:00 2001
+From: proto <proto@local>
+Date: Mon, 7 Dec 2026 13:21:06 +0000
+Subject: [PATCH 4/4] build: keep regex flag order and </script as written (oxc
+ printer normalises both; 5 of 902 effect files differed from tsc)
+
+---
+ harness/matrix/src/printer-spellings.ts       |  5 ++
+ src/transpile.rs                              | 89 ++++++++++++++++++-
+ .../typescript/printer-spellings/package.json |  1 +
+ .../typescript/printer-spellings/src/index.ts |  5 ++
+ .../printer-spellings/tsconfig.json           |  5 ++
+ 5 files changed, 102 insertions(+), 3 deletions(-)
+ create mode 100644 harness/matrix/src/printer-spellings.ts
+ create mode 100644 tests/fixtures/typescript/printer-spellings/package.json
+ create mode 100644 tests/fixtures/typescript/printer-spellings/src/index.ts
+ create mode 100644 tests/fixtures/typescript/printer-spellings/tsconfig.json
+
+diff --git a/harness/matrix/src/printer-spellings.ts b/harness/matrix/src/printer-spellings.ts
+new file mode 100644
+index 0000000..45685e8
+--- /dev/null
++++ b/harness/matrix/src/printer-spellings.ts
+@@ -0,0 +1,5 @@
++export const r = /a+b/mg;
++export const r2 = /x/ysmgid;
++export const t = (s: string) => `<script>${s}</script>`;
++export const u = "</SCRIPT>";
++// a comment with </script> in it
+diff --git a/src/transpile.rs b/src/transpile.rs
+index 3f6d5d4..951ff64 100644
+--- a/src/transpile.rs
++++ b/src/transpile.rs
+@@ -122,16 +122,20 @@ impl Output {
+     }
+ }
+ 
+-struct Scan {
++struct Scan<'s> {
+     esnext: bool,
+     /// Inside `declare namespace`, `declare module` or `declare global`, where nothing is emitted.
+     ambient: u32,
+     refused: Option<(Span, &'static str)>,
+     specifiers: Vec<String>,
+     import_meta: bool,
++    /// Regular expressions whose flags oxc prints in another order than written: the text
++    /// codegen prints and the text tsc keeps.
++    regex_flags: Vec<(String, String)>,
++    source: &'s str,
+ }
+ 
+-impl Scan {
++impl Scan<'_> {
+     fn refuse(&mut self, span: Span, what: &'static str) {
+         if self.refused.is_none_or(|(seen, _)| span.start < seen.start) {
+             self.refused = Some((span, what));
+@@ -148,7 +152,7 @@ impl Scan {
+     }
+ }
+ 
+-impl<'a> Visit<'a> for Scan {
++impl<'a> Visit<'a> for Scan<'_> {
+     fn visit_ts_enum_declaration(&mut self, it: &TSEnumDeclaration<'a>) {
+         if !it.declare && self.ambient == 0 {
+             self.refuse(it.span, "an enum");
+@@ -244,6 +248,20 @@ impl<'a> Visit<'a> for Scan {
+         walk::walk_import_expression(self, it);
+     }
+ 
++    fn visit_reg_exp_literal(&mut self, it: &oxc::ast::ast::RegExpLiteral<'a>) {
++        // Positions are only meaningful in the file being compiled, not in a declaration scan.
++        if let Some(written) = self.source.get(it.span.start as usize..it.span.end as usize)
++            && let Some(slash) = written.rfind('/')
++        {
++            let canonical = it.regex.flags.to_inline_string();
++            if written[slash + 1..] != *canonical.as_str() {
++                let pattern = &written[..=slash];
++                self.regex_flags
++                    .push((format!("{pattern}{}", canonical.as_str()), written.to_string()));
++            }
++        }
++    }
++
+     fn visit_ts_import_type(&mut self, it: &TSImportType<'a>) {
+         self.names(it.span, it.source.value.as_str(), false);
+         walk::walk_ts_import_type(self, it);
+@@ -334,6 +352,34 @@ fn exported_declared_value(program: &Program, scoping: &Scoping) -> Option<Span>
+     None
+ }
+ 
++/// Whether `<` + `after` + `script` (any case) occurs: `</script` or, with a backslash, `<\/script`.
++fn contains_script_close(text: &str, after: u8) -> bool {
++    let bytes = text.as_bytes();
++    let skip = if after == b'/' { 2 } else { 3 };
++    bytes.windows(skip + 6).any(|w| {
++        w[0] == b'<' && w[1] == after && (after == b'/' || w[2] == b'/') && w[skip..].eq_ignore_ascii_case(b"script")
++    })
++}
++
++/// `<\/script` (any case) back to `</script`. Each removed backslash leaves later source-map
++/// columns on that line one off (maps are not part of the parity promise).
++fn unescape_script_close(code: &str) -> String {
++    let bytes = code.as_bytes();
++    let mut out = Vec::with_capacity(bytes.len());
++    let mut i = 0;
++    while i < bytes.len() {
++        if bytes[i] == b'<' && bytes[i + 1..].starts_with(b"\\/") && bytes.len() >= i + 9 && bytes[i + 3..i + 9].eq_ignore_ascii_case(b"script") {
++            out.extend_from_slice(b"</");
++            out.extend_from_slice(&bytes[i + 3..i + 9]);
++            i += 9;
++        } else {
++            out.push(bytes[i]);
++            i += 1;
++        }
++    }
++    String::from_utf8(out).expect("only ASCII was moved")
++}
++
+ /// Whether `word` occurs in `source` as a whole identifier-like token.
+ fn mentions(source: &str, word: &str) -> bool {
+     let is_part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+@@ -472,6 +518,8 @@ pub fn scan_declaration(path: &Path, source: &str) -> Result<(Vec<String>, Vec<S
+         refused: None,
+         specifiers: Vec::new(),
+         import_meta: false,
++        regex_flags: Vec::new(),
++        source: "",
+     };
+     scan.visit_program(&parsed.program);
+     Ok((scan.specifiers, reference_paths(source)))
+@@ -511,6 +559,8 @@ pub fn transpile(path: &Path, source: &str, options: Options) -> Result<Output,
+         refused: None,
+         specifiers: Vec::new(),
+         import_meta: false,
++        regex_flags: Vec::new(),
++        source,
+     };
+     scan.visit_program(&program);
+     if let Some((span, what)) = scan.refused {
+@@ -566,6 +616,30 @@ pub fn transpile(path: &Path, source: &str, options: Options) -> Result<Output,
+         .with_source_text(source)
+         .build(&program);
+     let mut code = printed.code;
++    // oxc's printer normalises two spellings tsc keeps as written.
++    if !scan.regex_flags.is_empty() {
++        // Flags in canonical order (`/x/mg` printed as `/x/gm`): put back the written order.
++        let mut from = 0;
++        for (printed_as, written) in &scan.regex_flags {
++            let Some(at) = code[from..].find(printed_as.as_str()).map(|i| i + from) else {
++                return Err(format!(
++                    "{shown}: a regular expression kite build cannot print as written ({written}); use tsc for this project"
++                ));
++            };
++            code.replace_range(at..at + printed_as.len(), written);
++            from = at + written.len();
++        }
++    }
++    if contains_script_close(source, b'/') {
++        // `</script` is printed as `<\/script` everywhere, template text included, where tsc
++        // keeps the source text. Undone unless the source spelled it with the backslash.
++        if contains_script_close(source, b'\\') {
++            return Err(format!(
++                "{shown}: both `</script` and `<\\/script` appear; kite build cannot tell which oxc rewrote. use tsc for this project"
++            ));
++        }
++        code = unescape_script_close(&code);
++    }
+     let mut map = match printed.map {
+         None => None,
+         Some(generated) => {
+@@ -838,6 +912,15 @@ mod tests {
+         assert!(error.contains("import source"), "{error}");
+     }
+ 
++    #[test]
++    fn regex_flags_and_script_close_tags_are_printed_as_written() {
++        let out = js("export const r = /a/mg;\nexport const t = `</script>${1}</Script>`;\nexport const s = \"</script>\";\n");
++        assert!(out.contains("/a/mg;"), "{out}");
++        assert!(out.contains("`</script>${1}</Script>`"), "{out}");
++        assert!(out.contains("\"</script>\""), "{out}");
++        assert!(compile("export const t = `</script>`;\nexport const u = \"<\\/script>\";\n", VERBATIM).is_err());
++    }
++
+     #[test]
+     fn syntax_errors_and_jsx_are_reported() {
+         assert!(compile("export const = ;\n", LOOSE).is_err());
+diff --git a/tests/fixtures/typescript/printer-spellings/package.json b/tests/fixtures/typescript/printer-spellings/package.json
+new file mode 100644
+index 0000000..5ffd980
+--- /dev/null
++++ b/tests/fixtures/typescript/printer-spellings/package.json
+@@ -0,0 +1 @@
++{ "type": "module" }
+diff --git a/tests/fixtures/typescript/printer-spellings/src/index.ts b/tests/fixtures/typescript/printer-spellings/src/index.ts
+new file mode 100644
+index 0000000..45685e8
+--- /dev/null
++++ b/tests/fixtures/typescript/printer-spellings/src/index.ts
+@@ -0,0 +1,5 @@
++export const r = /a+b/mg;
++export const r2 = /x/ysmgid;
++export const t = (s: string) => `<script>${s}</script>`;
++export const u = "</SCRIPT>";
++// a comment with </script> in it
+diff --git a/tests/fixtures/typescript/printer-spellings/tsconfig.json b/tests/fixtures/typescript/printer-spellings/tsconfig.json
+new file mode 100644
+index 0000000..fa009d1
+--- /dev/null
++++ b/tests/fixtures/typescript/printer-spellings/tsconfig.json
+@@ -0,0 +1,5 @@
++{
++  // Spellings oxc's printer normalises and tsc keeps: regex flag order, `</script` in templates.
++  "compilerOptions": { "target": "ES2022", "module": "ESNext", "isolatedModules": true, "strict": true, "rootDir": "src", "outDir": "dist" },
++  "include": ["src"]
++}
+-- 
+2.43.0
+
