@@ -14,8 +14,9 @@ use oxc::ast::ast::{
     AccessorProperty, BindingIdentifier, Decorator, ExportAllDeclaration, ExportDefaultDeclarationKind,
     ExportFromDeclaration, ExportSpecifier, Expression, IdentifierReference, ImportDeclaration,
     ImportDeclarationSpecifier, ImportExpression, ImportMeta, ImportOrExportKind, ImportPhase, ModuleExportName,
-    Program, Statement, TSEnumDeclaration, TSExportAssignment, TSExternalModuleDeclaration, TSGlobalDeclaration,
-    TSImportEqualsDeclaration, TSImportType, TSNamespaceDeclaration, VariableDeclaration, VariableDeclarationKind,
+    Program, RegExpLiteral, Statement, TSEnumDeclaration, TSExportAssignment, TSExternalModuleDeclaration,
+    TSGlobalDeclaration, TSImportEqualsDeclaration, TSImportType, TSNamespaceDeclaration, VariableDeclaration,
+    VariableDeclarationKind,
 };
 use oxc::ast::builder::AstBuilder;
 use oxc::ast_visit::{Visit, walk};
@@ -333,6 +334,89 @@ fn exported_declared_value(program: &Program, scoping: &Scoping) -> Option<Span>
     None
 }
 
+/// Each regular expression literal left in the program: how oxc prints it, with its
+/// flags in canonical order, and how the source writes it, which is what tsc prints.
+struct RegExps<'s> {
+    source: &'s str,
+    found: Vec<(String, &'s str)>,
+}
+
+impl<'a> Visit<'a> for RegExps<'_> {
+    fn visit_reg_exp_literal(&mut self, it: &RegExpLiteral<'a>) {
+        let pattern = it.regex.pattern.text.as_str();
+        let printed = format!("/{pattern}/{}", it.regex.flags.to_inline_string().as_str());
+        let written = self
+            .source
+            .get(it.span.start as usize..it.span.end as usize)
+            .unwrap_or_default();
+        self.found.push((printed, written));
+    }
+}
+
+/// Whether `text` holds `<` + `between` + `script`, in any case.
+fn has_script_close(text: &str, between: &str) -> bool {
+    let bytes = text.as_bytes();
+    let length = 1 + between.len() + 6;
+    bytes.windows(length).any(|window| {
+        window[0] == b'<'
+            && window[1..=between.len()] == *between.as_bytes()
+            && window[1 + between.len()..].eq_ignore_ascii_case(b"script")
+    })
+}
+
+/// Puts back two spellings oxc's printer normalises and tsc keeps as written, or says
+/// why it cannot be sure which text is which:
+/// - regular expression flags, which oxc sorts (`/a/mg` is printed `/a/gm`);
+/// - `</script` in strings, templates and comments, which oxc prints as `<\/script`.
+///
+/// Both are put back by text, so each is done only where the text says unambiguously
+/// which occurrences oxc produced. Removing a backslash moves later source map columns
+/// on that line by one; maps are not held to tsc's.
+fn restore_spellings(program: &Program, source: &str, mut code: String) -> Result<String, String> {
+    let mut regexps = RegExps {
+        source,
+        found: Vec::new(),
+    };
+    regexps.visit_program(program);
+    let mut done: Vec<&str> = Vec::new();
+    for (printed, written) in &regexps.found {
+        if printed == written || done.contains(&printed.as_str()) {
+            continue;
+        }
+        // Every literal that prints this way must be written the same way, and must be the
+        // only place this text occurs in the output.
+        let same: Vec<&str> = regexps
+            .found
+            .iter()
+            .filter(|(p, _)| p == printed)
+            .map(|(_, w)| *w)
+            .collect();
+        if same.iter().any(|w| w != written) || code.matches(printed.as_str()).count() != same.len() {
+            return Err(format!("the regular expression {written} (oxc reorders its flags)"));
+        }
+        // Same length: the flags are the same letters in another order.
+        code = code.replace(printed.as_str(), written);
+        done.push(printed);
+    }
+    if has_script_close(source, "/") {
+        if has_script_close(source, "\\/") {
+            return Err("`</script` and `<\\/script` both appear in the file (oxc prints them alike)".to_string());
+        }
+        let mut out = String::with_capacity(code.len());
+        let mut rest = code.as_str();
+        while let Some(at) = rest.find("<\\/") {
+            let after = &rest[at + 3..];
+            let script = after.get(..6).is_some_and(|word| word.eq_ignore_ascii_case("script"));
+            out.push_str(&rest[..at]);
+            out.push_str(if script { "</" } else { "<\\/" });
+            rest = after;
+        }
+        out.push_str(rest);
+        code = out;
+    }
+    Ok(code)
+}
+
 /// Whether `word` occurs in `source` as a whole word, in code, a string or a comment.
 fn mentions(source: &str, word: &str) -> bool {
     let is_part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
@@ -564,7 +648,9 @@ pub fn transpile(path: &Path, source: &str, options: Options) -> Result<Output, 
         .with_options(print)
         .with_source_text(source)
         .build(&program);
-    let mut code = printed.code;
+    let mut code = restore_spellings(&program, source, printed.code).map_err(|what| {
+        format!("{shown}: {what}, which kite build cannot print as tsc does; use tsc for this project")
+    })?;
     let mut map = match printed.map {
         None => None,
         Some(generated) => {
@@ -851,6 +937,34 @@ mod tests {
     fn import_source_is_refused() {
         let error = compile("import source s from \"./a.js\";\nexport { s };\n", LOOSE).unwrap_err();
         assert!(error.contains("import source"), "{error}");
+    }
+
+    #[test]
+    fn regex_flags_and_script_close_tags_are_printed_as_written() {
+        let out = js(
+            "export const r = /a/mg;\nexport const s = /c/gm;\nexport const q = [/b/ysm, /b/ysm];\n\
+            export const t = `</script>${1}</Script>`;\nexport const u = \"</SCRIPT>\";\n// </script> in a comment\n",
+        );
+        for written in [
+            "/a/mg;",
+            "/c/gm;",
+            "[/b/ysm, /b/ysm]",
+            "`</script>${1}</Script>`",
+            "\"</SCRIPT>\"",
+        ] {
+            assert!(out.contains(written), "{written}: {out}");
+        }
+        // A backslash the source wrote stays when nothing else needs undoing.
+        assert!(js("export const u = \"<\\/script>\";\n").contains("<\\/script>"));
+        // Where the text cannot tell which is which, the file is refused.
+        for source in [
+            "export const t = `</script>`;\nexport const u = \"<\\/script>\";\n",
+            "export const r = /a/mg;\nexport const s = \"/a/gm\";\n",
+            "export const r = /a/mg;\nexport const s = /a/gm;\nexport const q = /a/gm;\n// /a/gm\n",
+        ] {
+            let error = compile(source, VERBATIM).unwrap_err();
+            assert!(error.contains("cannot print as tsc does"), "{source}: {error}");
+        }
     }
 
     #[test]
