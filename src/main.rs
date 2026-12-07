@@ -33,6 +33,7 @@ kite — install and run JavaScript packages from package-lock.json, and build T
 
 Usage:
   kite [options] ci [--omit=dev|optional|peer]... [--ignore-scripts]
+  kite [options] fetch [--omit=dev|optional|peer]...
   kite [options] install [pkg[@spec]...] [-D|-O|-P|--save-peer] [-E] [--lockfile-only]
   kite [options] uninstall <pkg>... [--lockfile-only]
   kite [options] update [pkg...] [--lockfile-only]
@@ -129,6 +130,38 @@ fn real_main() -> Result<u8, String> {
                 jobs: g.jobs.unwrap_or_else(pool::default_jobs),
                 quiet: g.quiet,
             })
+        }
+        // Fills the store from package-lock.json alone (for a Docker layer
+        // that stays cached until the lockfile changes).
+        "fetch" => {
+            let mut cli = config::Cli::default();
+            while let Some(arg) = args.next() {
+                if global_option(&mut g, &arg, &mut args)? {
+                    continue;
+                }
+                match arg.split('=').next().unwrap_or("") {
+                    "--omit" => match value(&arg, &mut args)?.as_str() {
+                        v @ ("dev" | "optional" | "peer") => cli.omit.push(v.to_string()),
+                        other => {
+                            return Err(format!("--omit={other} is not supported (dev, optional, peer)"));
+                        }
+                    },
+                    _ => return Err(format!("unknown argument {arg:?} for fetch")),
+                }
+            }
+            let dir = project_dir(&g)?;
+            let cfg = load_config(&dir, &cli, g.quiet)?;
+            install::fetch(
+                &dir,
+                &g.store.clone().unwrap_or_else(store::Store::default_root),
+                &install::Omit {
+                    dev: cfg.omit_dev,
+                    optional: cfg.omit_optional,
+                    peer: cfg.omit_peer,
+                },
+                g.quiet,
+            )?;
+            Ok(0)
         }
         "ci" | "clean-install" => {
             let mut omit = install::Omit::default();

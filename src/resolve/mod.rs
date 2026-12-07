@@ -309,13 +309,25 @@ pub fn ci_ideal_flags(
     lock: &Lockfile,
     store: &std::path::Path,
 ) -> Result<std::collections::HashMap<String, NodeFlags>, String> {
-    let project = dir.to_string_lossy().trim_end_matches('/').to_string();
     let pkg_path = dir.join("package.json");
     let text = fs::read_to_string(&pkg_path).map_err(|e| format!("cannot read {}: {e}", pkg_path.display()))?;
     let raw: serde_json::Map<String, Value> = match serde_json::from_str(&text) {
         Ok(Value::Object(m)) => m,
         _ => return Err(format!("{} is not a JSON object", pkg_path.display())),
     };
+    ci_ideal_flags_for(dir, raw, lock, store)
+}
+
+/// `ci_ideal_flags` with the root manifest given: `kite fetch` passes the
+/// lockfile's root entry, which npm writes from package.json, when the
+/// project's package.json is not there.
+pub fn ci_ideal_flags_for(
+    dir: &std::path::Path,
+    raw: serde_json::Map<String, Value>,
+    lock: &Lockfile,
+    store: &std::path::Path,
+) -> Result<std::collections::HashMap<String, NodeFlags>, String> {
+    let project = dir.to_string_lossy().trim_end_matches('/').to_string();
     let reg = Registry::new(store.join("packuments"), None);
     let mut b = Builder::new(&project, normalize_root_package(raw), Some(lock), &reg, false)?;
     b.apply_requests(&Requests::default())?;
