@@ -66,11 +66,67 @@ pub fn current_umask() -> u32 {
 pub fn read_manifest(dir: &Path) -> Result<Map<String, Value>, String> {
     let path = dir.join("package.json");
     let text = fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    match serde_json::from_str(&text) {
+    parse_manifest(&path, &text)
+}
+
+fn parse_manifest(path: &Path, text: &str) -> Result<Map<String, Value>, String> {
+    match serde_json::from_str(text) {
         Ok(Value::Object(map)) => Ok(map),
         Ok(_) => Err(format!("{} is not a JSON object", path.display())),
         Err(e) => Err(format!("{}: invalid JSON: {e}", path.display())),
     }
+}
+
+/// The project's package.json, read once per run.
+pub struct Manifest {
+    pub map: Map<String, Value>,
+    /// Its formatting, which the hidden lockfile copies.
+    pub style: json::Style,
+}
+
+impl Manifest {
+    pub fn read(dir: &Path) -> Result<Manifest, String> {
+        let path = dir.join("package.json");
+        let text = fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        Manifest::parse(&path, &text)
+    }
+
+    pub fn parse(path: &Path, text: &str) -> Result<Manifest, String> {
+        Ok(Manifest {
+            map: parse_manifest(path, text)?,
+            style: json::Style::detect(text),
+        })
+    }
+}
+
+/// What `reify` installs: package.json, the lockfile, and the dependency
+/// flags npm ci's ideal tree computed for each of its locations (building
+/// that tree is also what proved the lockfile in sync with package.json).
+pub struct Input {
+    pub manifest: Manifest,
+    pub lock: Lockfile,
+    pub ideal: HashMap<String, crate::resolve::NodeFlags>,
+}
+
+impl Input {
+    /// npm ci's validation, with package.json and package-lock.json read once.
+    pub fn validate(dir: &Path, store: &Path) -> Result<Input, String> {
+        let manifest = Manifest::read(dir)?;
+        let lock = Lockfile::read(&dir.join("package-lock.json"))?;
+        lock.root().ok_or("lockfile has no root entry (\"\")")?;
+        let ideal = crate::resolve::ci_ideal_flags(dir, &manifest.map, &lock, store)?;
+        Ok(Input { manifest, lock, ideal })
+    }
+}
+
+/// The lockfile `npm install` started from. It supplies integrity for
+/// installed packages when the hidden lockfile cannot be trusted.
+#[derive(Clone, Copy)]
+pub enum Previous<'a> {
+    None,
+    /// The lockfile being installed is the one the run started from.
+    Same,
+    Old(&'a Lockfile),
 }
 
 struct Plan {
@@ -245,7 +301,8 @@ pub enum Mode {
 }
 
 pub fn ci(opts: &CiOptions) -> Result<(), String> {
-    reify(opts, Mode::Clean, None)
+    let input = Input::validate(&opts.dir, &opts.store)?;
+    reify(opts, Mode::Clean, input, Previous::None)
 }
 
 static ASIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -287,14 +344,17 @@ struct Actual {
 
 /// arborist loadActual: the hidden lockfile when nothing in node_modules is
 /// newer than it, otherwise each installed package's package.json (which
-/// carries no integrity, so those packages count as changed).
-fn load_actual(dir: &Path, local_roots: &[String], previous: Option<&Lockfile>) -> HashMap<String, Actual> {
+/// carries no integrity, so those packages count as changed). Also returns
+/// the hidden lockfile's text when it was trusted.
+fn load_actual(
+    dir: &Path,
+    local_roots: &[String],
+    previous: Option<&Lockfile>,
+) -> (HashMap<String, Actual>, Option<String>) {
     let nm = dir.join("node_modules");
     let hidden = nm.join(".package-lock.json");
-    if crate::resolve::hidden_lockfile_current(dir, &hidden)
-        && let Ok(h) = Lockfile::read(&hidden)
-    {
-        return h
+    if let Some((h, text)) = crate::resolve::hidden_lockfile_load(dir, &hidden) {
+        let actual = h
             .entries
             .iter()
             .filter(|e| !e.is_root())
@@ -312,6 +372,7 @@ fn load_actual(dir: &Path, local_roots: &[String], previous: Option<&Lockfile>) 
                 )
             })
             .collect();
+        return (actual, Some(text));
     }
     // loadActual reaches a project folder only through a link on disk; with
     // the link gone, that folder's node_modules is not part of the tree.
@@ -349,7 +410,7 @@ fn load_actual(dir: &Path, local_roots: &[String], previous: Option<&Lockfile>) 
             }
         }
     }
-    out
+    (out, None)
 }
 
 fn scan_node_modules(dir: &Path, owner: &str, out: &mut HashMap<String, Actual>) {
@@ -469,7 +530,8 @@ fn unchanged(dir: &Path, e: &Entry, actual: &Actual, bins: &[(String, String)]) 
 /// and refuses entries kite cannot install.
 fn check_lockfile(lock: &mut Lockfile, ideal: &HashMap<String, crate::resolve::NodeFlags>) -> Result<(), String> {
     // Extraneous lockfile entries are pruned from the ideal tree, so they
-    // are not installed.
+    // are not installed. (`Previous::Same` does not need them either: a
+    // package installed at such a location goes, whatever its integrity.)
     lock.entries.retain(|e| e.is_root() || ideal.contains_key(&e.path));
     for e in &mut lock.entries {
         if let Some(f) = ideal.get(&e.path) {
@@ -521,7 +583,7 @@ pub fn fetch(dir: &Path, store_root: &Path, omit: &Omit, quiet: bool) -> Result<
     let mut lock = Lockfile::read(&dir.join("package-lock.json"))?;
     let root = lock.root().ok_or("lockfile has no root entry (\"\")")?.raw.clone();
     let ideal = if dir.join("package.json").exists() {
-        crate::resolve::ci_ideal_flags(dir, &lock, store_root)?
+        crate::resolve::ci_ideal_flags(dir, &read_manifest(dir)?, &lock, store_root)?
     } else {
         crate::resolve::ci_ideal_flags_for(dir, root, &lock, store_root)?
     };
@@ -555,7 +617,7 @@ pub fn fetch(dir: &Path, store_root: &Path, omit: &Omit, quiet: bool) -> Result<
     Ok(())
 }
 
-pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Result<(), String> {
+pub fn reify(opts: &CiOptions, mode: Mode, input: Input, previous: Previous) -> Result<(), String> {
     let started = Instant::now();
     // Configuration errors must surface before node_modules is touched.
     let network_concurrency = network_concurrency()?;
@@ -569,10 +631,12 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
         }
     };
     let dir = &opts.dir;
-    let manifest = read_manifest(dir)?;
-    let mut lock = Lockfile::read(&dir.join("package-lock.json"))?;
+    let Input {
+        manifest,
+        mut lock,
+        ideal,
+    } = input;
     lock.root().ok_or("lockfile has no root entry (\"\")")?;
-    let ideal = crate::resolve::ci_ideal_flags(dir, &lock, &opts.store)?;
     check_lockfile(&mut lock, &ideal)?;
 
     mark("validate");
@@ -606,6 +670,8 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
     // The bins each replaced package had before, removed when it is placed.
     let mut old_bins: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let in_lockfile: HashSet<&str> = lock.entries.iter().map(|e| e.path.as_str()).collect();
+    // The hidden lockfile's text, when it described node_modules at the start.
+    let mut hidden_before: Option<String> = None;
     let changed: HashSet<usize> = match mode {
         Mode::Clean => plan.install.iter().copied().collect(),
         Mode::Incremental { .. } => {
@@ -616,7 +682,13 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
                 .map(|e| e.path.clone())
                 .collect();
             sweep_aside_leftovers(dir, &local_roots);
-            let actual = load_actual(dir, &local_roots, previous);
+            let previous = match previous {
+                Previous::None => None,
+                Previous::Same => Some(&lock),
+                Previous::Old(l) => Some(l),
+            };
+            let (actual, hidden_text) = load_actual(dir, &local_roots, previous);
+            hidden_before = hidden_text;
             let wanted: HashSet<&str> = plan.install.iter().map(|&i| lock.entries[i].path.as_str()).collect();
             // Installed but no longer wanted, shallowest first. Only packages
             // inside a node_modules folder are ever removed; link targets are
@@ -969,7 +1041,11 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
         // npm creates itself (no lockfile, or a new link) shares them.
         let new_link = match mode {
             Mode::Clean => false,
-            Mode::Incremental { .. } => previous.is_none_or(|p| p.entries.iter().all(|x| x.path != e.path)),
+            Mode::Incremental { .. } => match previous {
+                Previous::None => true,
+                Previous::Same => false,
+                Previous::Old(p) => p.entries.iter().all(|x| x.path != e.path),
+            },
         };
         let implicit_gyp = new_link || package.contains_key("scripts");
         link_nodes.push(scripts::ScriptNode {
@@ -1000,7 +1076,8 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
 
     mark("bins+scripts");
     // A failed optional package is removed with everything only it needed.
-    if !failed.is_empty() {
+    let any_failed = !failed.is_empty();
+    if any_failed {
         let graph = Graph::build(&lock.entries);
         for i in failed {
             for j in graph.optional_set(i) {
@@ -1018,7 +1095,17 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
         plan.install.retain(|i| plan.present.contains(i));
     }
 
-    write_hidden_lockfile(dir, &lock, &plan).map_err(|e| format!("writing node_modules/.package-lock.json: {e}"))?;
+    // npm rewrites the hidden lockfile at the end of every reify, which makes
+    // it newer than every folder again. Keeping the old file instead is the
+    // same only if it was trusted at the start (so it is already newer than
+    // every folder), nothing in node_modules was touched since, and its
+    // bytes are what would be written.
+    let untouched = changed.is_empty() && gone.is_empty() && !any_failed;
+    let hidden_text = hidden_lockfile_text(dir, &lock, &plan, &manifest.style)?;
+    if !keep_hidden_lockfile(hidden_before.as_deref(), untouched, &hidden_text) {
+        write_hidden_lockfile(dir, &hidden_text)
+            .map_err(|e| format!("writing node_modules/.package-lock.json: {e}"))?;
+    }
 
     mark("hidden-lock");
     let any_change = !changed.is_empty() || diff_removed > 0;
@@ -1027,7 +1114,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
         if any_change {
             scripts::run_root(
                 dir,
-                &manifest,
+                &manifest.map,
                 &["predependencies", "dependencies", "postdependencies"],
                 &ctx,
             )?;
@@ -1035,7 +1122,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
         if root_lifecycle {
             scripts::run_root(
                 dir,
-                &manifest,
+                &manifest.map,
                 &[
                     "preinstall",
                     "install",
@@ -1115,11 +1202,26 @@ fn relative_path(from_dir: &Path, to: &Path) -> PathBuf {
     out
 }
 
+/// Whether reify may leave node_modules/.package-lock.json as it is: it was
+/// trusted when the run started (`current` is its text then), the run
+/// touched nothing in node_modules, and the text it would write is the same.
+fn keep_hidden_lockfile(current: Option<&str>, untouched: bool, new: &str) -> bool {
+    untouched && current == Some(new)
+}
+
+fn write_hidden_lockfile(dir: &Path, text: &str) -> io::Result<()> {
+    let nm = dir.join("node_modules");
+    if !nm.is_dir() {
+        return Ok(());
+    }
+    fs::write(nm.join(".package-lock.json"), text)
+}
+
 /// node_modules/.package-lock.json, as reify writes it: the lockfile's
 /// top-level keys and a metaFromNode entry for every node in the tree
 /// except the root, sorted by json-stringify-nice and formatted like the
 /// root package.json.
-fn write_hidden_lockfile(dir: &Path, lock: &Lockfile, plan: &Plan) -> Result<(), String> {
+fn hidden_lockfile_text(dir: &Path, lock: &Lockfile, plan: &Plan, style: &json::Style) -> Result<String, String> {
     let mut packages = Map::new();
     for (i, e) in lock.entries.iter().enumerate() {
         if !plan.present.contains(&i) {
@@ -1189,18 +1291,7 @@ fn write_hidden_lockfile(dir: &Path, lock: &Lockfile, plan: &Plan) -> Result<(),
     out.insert("lockfileVersion".into(), Value::from(3));
     out.insert("requires".into(), Value::Bool(true));
     out.insert("packages".into(), Value::Object(packages));
-    let nm = dir.join("node_modules");
-    if !nm.is_dir() {
-        return Ok(());
-    }
-    let style = fs::read_to_string(dir.join("package.json"))
-        .map(|t| json::Style::detect(&t))
-        .unwrap_or_default();
-    fs::write(
-        nm.join(".package-lock.json"),
-        lockmeta::lockfile_text(&Value::Object(out), &style),
-    )
-    .map_err(|e| e.to_string())
+    Ok(lockmeta::lockfile_text(&Value::Object(out), style))
 }
 
 /// npm-normalize-package-bin mutates the manifest it links bins from, so
@@ -1255,7 +1346,7 @@ mod incremental_tests {
         file("node_modules/@s/a-file");
         folder("node_modules/.cache/x");
         file("node_modules/.package-lock.json");
-        let actual = load_actual(&dir, &[], None);
+        let (actual, _) = load_actual(&dir, &[], None);
         std::fs::remove_dir_all(&dir).unwrap();
         let mut locs: Vec<&str> = actual.keys().map(String::as_str).collect();
         locs.sort();
@@ -1391,5 +1482,225 @@ mod fetch_tests {
             fs::remove_dir_all(&d).unwrap();
         }
         let _ = fs::remove_dir_all(&store);
+    }
+}
+
+/// A project that `kite install` handles end to end without the registry:
+/// a `file:` link to the folder `a`, and the registry package `b` (with a
+/// bin) whose store entry is written by hand.
+#[cfg(test)]
+pub mod test_project {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
+
+    pub struct Project {
+        pub dir: PathBuf,
+        pub store: PathBuf,
+        root: PathBuf,
+    }
+
+    impl Project {
+        pub fn new(tag: &str) -> Project {
+            use base64::Engine;
+            use sha2::Digest;
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!("kite-{tag}-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let dir = root.join("project");
+            let store = root.join("store");
+            fs::create_dir_all(dir.join("a")).unwrap();
+            fs::write(
+                dir.join("package.json"),
+                "{\n  \"name\": \"t\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"a\": \"file:a\",\n    \"b\": \"^1.0.0\"\n  }\n}\n",
+            )
+            .unwrap();
+            fs::write(dir.join("a/package.json"), "{\"name\":\"a\",\"version\":\"1.0.0\"}\n").unwrap();
+
+            let sri = format!(
+                "sha512-{}",
+                base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(b"b@1.0.0"))
+            );
+            let key = crate::integrity::Integrity::parse(&sri).unwrap().store_key();
+            let umask = super::current_umask();
+            let entry = store.join("v2").join(format!("u{umask:03o}")).join(key);
+            fs::create_dir_all(entry.join("package")).unwrap();
+            let mut index = String::new();
+            for (name, text, mode) in [
+                (
+                    "package.json",
+                    "{\"name\":\"b\",\"version\":\"1.0.0\",\"bin\":\"cli.js\"}\n",
+                    0o666,
+                ),
+                ("cli.js", "#!/usr/bin/env node\n", 0o777),
+            ] {
+                let path = entry.join("package").join(name);
+                fs::write(&path, text).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode & !umask)).unwrap();
+                let m = fs::metadata(&path).unwrap();
+                index.push_str(&format!(
+                    "{:o} {} {}.{} {name}\n",
+                    m.mode() & 0o7777,
+                    m.len(),
+                    m.mtime(),
+                    m.mtime_nsec()
+                ));
+            }
+            fs::write(entry.join("index"), index).unwrap();
+            fs::write(
+                dir.join("package-lock.json"),
+                format!(
+                    r#"{{
+  "name": "t",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {{
+    "": {{ "name": "t", "version": "1.0.0", "dependencies": {{ "a": "file:a", "b": "^1.0.0" }} }},
+    "a": {{ "version": "1.0.0" }},
+    "node_modules/a": {{ "resolved": "a", "link": true }},
+    "node_modules/b": {{
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/b/-/b-1.0.0.tgz",
+      "integrity": "{sri}",
+      "bin": {{ "b": "cli.js" }}
+    }}
+  }}
+}}
+"#
+                ),
+            )
+            .unwrap();
+            Project { store, dir, root }
+        }
+
+        pub fn options(&self) -> super::CiOptions {
+            super::CiOptions {
+                dir: self.dir.clone(),
+                omit: super::Omit::default(),
+                ignore_scripts: true,
+                store: self.store.clone(),
+                jobs: 2,
+                quiet: true,
+            }
+        }
+
+        /// A plain `kite install`.
+        pub fn install(&self) {
+            self.install_with(self.options());
+        }
+
+        pub fn install_with(&self, ci: super::CiOptions) {
+            crate::resolve::run(crate::resolve::ResolveOptions {
+                ci,
+                add: Vec::new(),
+                save_type: None,
+                save_exact: false,
+                rm: Vec::new(),
+                update: None,
+                lockfile_only: false,
+                before: None,
+            })
+            .unwrap();
+        }
+
+        pub fn path(&self, rel: &str) -> PathBuf {
+            self.dir.join(rel)
+        }
+
+        pub fn hidden(&self) -> PathBuf {
+            self.path("node_modules/.package-lock.json")
+        }
+
+        pub fn mtime(&self, rel: &str) -> SystemTime {
+            fs::metadata(self.path(rel)).unwrap().modified().unwrap()
+        }
+
+        /// Gives `rel` a modification time a minute from now, so the test does
+        /// not depend on the filesystem's timestamp granularity.
+        pub fn date_ahead(&self, rel: &str) -> SystemTime {
+            let later = SystemTime::now() + Duration::from_secs(60);
+            set_mtime(&self.path(rel), later);
+            self.mtime(rel)
+        }
+    }
+
+    pub fn set_mtime(path: &Path, time: SystemTime) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .or_else(|_| fs::File::open(path))
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
+    impl Drop for Project {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+#[cfg(test)]
+mod hidden_lockfile_tests {
+    use super::keep_hidden_lockfile;
+    use super::test_project::{Project, set_mtime};
+    use std::fs;
+
+    #[test]
+    fn the_rule() {
+        assert!(keep_hidden_lockfile(Some("x"), true, "x"));
+        // Not trusted at the start: its mtime vouches for nothing.
+        assert!(!keep_hidden_lockfile(None, true, "x"));
+        // Something in node_modules changed: it must become the newest file.
+        assert!(!keep_hidden_lockfile(Some("x"), false, "x"));
+        assert!(!keep_hidden_lockfile(Some("x"), true, "y"));
+    }
+
+    #[test]
+    fn a_no_op_keeps_it_only_when_it_was_current_untouched_and_equal() {
+        let p = Project::new("hidden-keep");
+        p.install();
+        let text = fs::read_to_string(p.hidden()).unwrap();
+        assert!(text.contains("\"node_modules/a\""), "{text}");
+
+        // Current, nothing to do, same bytes: kept as it is, mtime included.
+        let ahead = p.date_ahead("node_modules/.package-lock.json");
+        p.install();
+        assert_eq!(p.mtime("node_modules/.package-lock.json"), ahead);
+        assert_eq!(fs::read_to_string(p.hidden()).unwrap(), text);
+
+        // Current and nothing to do, but other bytes (same data): rewritten.
+        fs::write(p.hidden(), text.replace("  ", "\t")).unwrap();
+        p.date_ahead("node_modules/.package-lock.json");
+        p.install();
+        assert_eq!(fs::read_to_string(p.hidden()).unwrap(), text);
+        assert_ne!(p.mtime("node_modules/.package-lock.json"), ahead);
+
+        // Stale (a package folder newer than it), nothing placed or removed,
+        // same bytes: rewritten, so it is newest again as npm leaves it.
+        let ahead = p.date_ahead("node_modules/.package-lock.json");
+        set_mtime(&p.path("node_modules/b"), ahead + std::time::Duration::from_secs(60));
+        p.install();
+        assert_eq!(fs::read_to_string(p.hidden()).unwrap(), text);
+        assert_ne!(p.mtime("node_modules/.package-lock.json"), ahead);
+
+        // Still current, but a package is placed again (its bin was missing),
+        // and the bytes come out the same: rewritten, so it is newer than
+        // the replaced folder.
+        fs::remove_file(p.path("node_modules/.bin/b")).unwrap();
+        let ahead = p.date_ahead("node_modules/.package-lock.json");
+        p.install();
+        assert!(
+            fs::symlink_metadata(p.path("node_modules/.bin/b"))
+                .unwrap()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(p.hidden()).unwrap(), text);
+        assert_ne!(p.mtime("node_modules/.package-lock.json"), ahead);
+        assert!(p.mtime("node_modules/.package-lock.json") >= p.mtime("node_modules/b"));
     }
 }

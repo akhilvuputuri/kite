@@ -81,14 +81,30 @@ fn normalize_before(before: &str) -> Result<String, String> {
 /// node_modules and symlinked targets) is newer than the hidden lockfile,
 /// every package folder is listed in it, and every listed package was found.
 /// Names starting with `.` and plain files are ignored.
+#[cfg(test)]
 pub fn hidden_lockfile_current(project: &std::path::Path, hidden: &std::path::Path) -> bool {
+    hidden_lockfile_load(project, hidden).is_some()
+}
+
+/// The hidden lockfile, parsed and as text, when `hidden_lockfile_current`
+/// holds; it is read and parsed only once.
+pub fn hidden_lockfile_load(project: &std::path::Path, hidden: &std::path::Path) -> Option<(Lockfile, String)> {
+    let lock_time = fs::metadata(hidden).and_then(|m| m.modified()).ok()?;
+    let text = fs::read_to_string(hidden).ok()?;
+    let data = Lockfile::parse(&text).ok()?;
+    let listed: std::collections::HashSet<String> = data.entries.iter().map(|e| e.path.clone()).collect();
+    fresh_walk(project, lock_time, &listed).then_some((data, text))
+}
+
+/// The walk behind `hidden_lockfile_current`, against the locations a
+/// hidden lockfile written at `lock_time` lists.
+pub fn fresh_walk(
+    project: &std::path::Path,
+    lock_time: std::time::SystemTime,
+    listed: &std::collections::HashSet<String>,
+) -> bool {
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
-    let Ok(lock_time) = fs::metadata(hidden).and_then(|m| m.modified()) else {
-        return false;
-    };
-    let Ok(data) = Lockfile::read(hidden) else { return false };
-    let listed: HashSet<String> = data.entries.iter().map(|e| e.path.clone()).collect();
     let root = match fs::canonicalize(project) {
         Ok(r) => r,
         Err(_) => return false,
@@ -156,15 +172,7 @@ pub fn hidden_lockfile_current(project: &std::path::Path, hidden: &std::path::Pa
         true
     }
     let mut seen = HashSet::new();
-    if !walk(
-        &root.join("node_modules"),
-        &root,
-        lock_time,
-        &listed,
-        &mut seen,
-        &rel,
-        0,
-    ) {
+    if !walk(&root.join("node_modules"), &root, lock_time, listed, &mut seen, &rel, 0) {
         return false;
     }
     listed.iter().all(|loc| seen.contains(loc))
@@ -191,7 +199,8 @@ pub fn run(opts: ResolveOptions) -> Result<(), String> {
         return Err("npm-shrinkwrap.json is not supported".into());
     }
     let lock_path = dir.join("package-lock.json");
-    let lock = if lock_path.exists() {
+    let lock_from_file = lock_path.exists();
+    let lock = if lock_from_file {
         Some(Lockfile::read(&lock_path)?)
     } else {
         // Without a lockfile npm starts from what is installed (loadActual).
@@ -201,14 +210,16 @@ pub fn run(opts: ResolveOptions) -> Result<(), String> {
         if hidden.exists() {
             // Arborist trusts the hidden lockfile only when nothing in
             // node_modules changed after it was written.
-            if !hidden_lockfile_current(&dir, &hidden) {
-                return Err(
-                    "there is no package-lock.json, and node_modules changed after it was last installed; \
-                            remove node_modules or restore package-lock.json"
-                        .into(),
-                );
+            match hidden_lockfile_load(&dir, &hidden) {
+                Some((hidden_lock, _)) => Some(hidden_lock),
+                None => {
+                    return Err(
+                        "there is no package-lock.json, and node_modules changed after it was last installed; \
+                                remove node_modules or restore package-lock.json"
+                            .into(),
+                    );
+                }
             }
-            Some(Lockfile::read(&hidden)?)
         } else if fs::read_dir(dir.join("node_modules"))
             .map(|d| d.flatten().any(|e| !e.file_name().to_string_lossy().starts_with('.')))
             .unwrap_or(false)
@@ -249,6 +260,12 @@ pub fn run(opts: ResolveOptions) -> Result<(), String> {
         update_all,
         update_names: opts.update.clone().unwrap_or_default(),
     };
+    // npm install with no package arguments.
+    let plain = opts.add.is_empty() && opts.rm.is_empty() && opts.update.is_none();
+    let saves_package_json = !opts.add.is_empty() || !opts.rm.is_empty();
+    // Reify needs package.json as written, not normalised; unless it is
+    // saved below, that is the text already read.
+    let raw_manifest = (!saves_package_json).then(|| raw_pkg.clone());
     let root_pkg = normalize_root_package(raw_pkg);
     let mut b = Builder::new(&project, root_pkg, lock.as_ref(), &reg, update_all)?;
     b.apply_requests(&requests)?;
@@ -257,12 +274,18 @@ pub fn run(opts: ResolveOptions) -> Result<(), String> {
 
     let raw_specs: Vec<(String, String)> = add.iter().map(|a| (a.name.clone(), a.raw_spec.clone())).collect();
     save::update_root_specs(&mut b, &raw_specs, opts.save_exact);
-    if !opts.add.is_empty() || !opts.rm.is_empty() {
-        let root = b.t.root;
-        save::save_package_json(&dir, &b.t.nodes[root].package)?;
-    }
-    let style = crate::json::Style::detect(&fs::read_to_string(&pkg_path).unwrap_or_default());
-    let text = save::lockfile_text(&b.t, lock.as_ref().map(|l| &l.raw), &style);
+    let manifest = match raw_manifest {
+        Some(map) => install::Manifest {
+            map,
+            style: crate::json::Style::detect(&pkg_text),
+        },
+        None => {
+            let root = b.t.root;
+            save::save_package_json(&dir, &b.t.nodes[root].package)?;
+            install::Manifest::read(&dir)?
+        }
+    };
+    let text = save::lockfile_text(&b.t, lock.as_ref().map(|l| &l.raw), &manifest.style);
     let changed = fs::read_to_string(&lock_path).map(|old| old != text).unwrap_or(true);
     if changed {
         crate::json::write_atomic(&lock_path, text.as_bytes()).map_err(|e| format!("{}: {e}", lock_path.display()))?;
@@ -279,7 +302,6 @@ pub fn run(opts: ResolveOptions) -> Result<(), String> {
     }
     // npm install reifies incrementally and runs the root lifecycle only
     // when no packages were named.
-    let root_scripts = opts.add.is_empty() && opts.rm.is_empty() && opts.update.is_none();
     let command = if !opts.rm.is_empty() {
         "uninstall"
     } else if opts.update.is_some() {
@@ -287,11 +309,34 @@ pub fn run(opts: ResolveOptions) -> Result<(), String> {
     } else {
         "install"
     };
-    install::reify(
-        &opts.ci,
-        install::Mode::Incremental { root_scripts, command },
-        lock.as_ref(),
-    )
+    let mode = install::Mode::Incremental {
+        root_scripts: plain,
+        command,
+    };
+    let lock = match lock {
+        // The lockfile on disk is the one the tree was built from, and that
+        // tree is exactly the one npm ci's validation would build from it
+        // (the same package.json, lockfile and default requests), so it is
+        // neither parsed nor built a second time.
+        Some(lock) if plain && lock_from_file && !changed => {
+            let ideal = ideal_flags_of(&b, &lock)?;
+            drop(b);
+            let input = install::Input { manifest, lock, ideal };
+            return install::reify(&opts.ci, mode, input, install::Previous::Same);
+        }
+        other => other,
+    };
+    drop(b);
+    let new_lock = Lockfile::parse(&text).map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    new_lock.root().ok_or("lockfile has no root entry (\"\")")?;
+    let ideal = ci_ideal_flags(&dir, &manifest.map, &new_lock, &opts.ci.store)?;
+    let input = install::Input {
+        manifest,
+        lock: new_lock,
+        ideal,
+    };
+    let previous = lock.as_ref().map_or(install::Previous::None, install::Previous::Old);
+    install::reify(&opts.ci, mode, input, previous)
 }
 
 /// Dependency flags of one lockfile location, as npm ci computes them.
@@ -308,16 +353,11 @@ pub struct NodeFlags {
 /// (validate-lockfile.js), and use its recomputed dependency flags.
 pub fn ci_ideal_flags(
     dir: &std::path::Path,
+    manifest: &serde_json::Map<String, Value>,
     lock: &Lockfile,
     store: &std::path::Path,
 ) -> Result<std::collections::HashMap<String, NodeFlags>, String> {
-    let pkg_path = dir.join("package.json");
-    let text = fs::read_to_string(&pkg_path).map_err(|e| format!("cannot read {}: {e}", pkg_path.display()))?;
-    let raw: serde_json::Map<String, Value> = match serde_json::from_str(&text) {
-        Ok(Value::Object(m)) => m,
-        _ => return Err(format!("{} is not a JSON object", pkg_path.display())),
-    };
-    ci_ideal_flags_for(dir, raw, lock, store)
+    ci_ideal_flags_for(dir, manifest.clone(), lock, store)
 }
 
 /// `ci_ideal_flags` with the root manifest given: `kite fetch` passes the
@@ -335,6 +375,12 @@ pub fn ci_ideal_flags_for(
     b.apply_requests(&Requests::default())?;
     b.build_deps()?;
     b.finish()?;
+    ideal_flags_of(&b, lock)
+}
+
+/// validate-lockfile.js against a built ideal tree, and the dependency
+/// flags that tree computed for each location.
+fn ideal_flags_of(b: &Builder, lock: &Lockfile) -> Result<std::collections::HashMap<String, NodeFlags>, String> {
     let mut locked: std::collections::HashMap<&str, Option<&str>> = std::collections::HashMap::new();
     for e in &lock.entries {
         locked.insert(e.path.as_str(), e.version.as_deref());
