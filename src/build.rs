@@ -75,18 +75,23 @@ fn output_extension(
             "{shown}: kite build writes ES modules only, not .cts files; use tsc for this project"
         ));
     }
-    if name.ends_with(".tsx") {
-        return Err(format!(
-            "{shown}: kite build does not compile JSX yet; use tsc for this project"
-        ));
-    }
+    let extension = if name.ends_with(".tsx") {
+        project.jsx_extension.ok_or_else(|| {
+            format!(
+                "{shown}: kite build compiles JSX only when compilerOptions.jsx is \"preserve\" or \"react-native\"; \
+                 use tsc for this project"
+            )
+        })?
+    } else {
+        "js"
+    };
     if project.node_modules_format && !package_is_module(source.parent().unwrap_or(Path::new("/")), modules) {
         return Err(format!(
             "{shown}: tsc compiles this file to CommonJS, because its package.json does not say \
              \"type\": \"module\". kite build writes ES modules only; use tsc for this project"
         ));
     }
-    Ok("js")
+    Ok(extension)
 }
 
 /// The files a module specifier could mean, in the order tsc tries them.
@@ -632,6 +637,31 @@ mod tests {
         );
         assert!(run(&cts, None).unwrap_err().contains(".cts"));
         fs::remove_dir_all(cts).unwrap();
+
+        // JSX: refused unless kept as written, and then only as an ES module.
+        let tsx = project(
+            "tsx",
+            &[
+                MODULE,
+                ("tsconfig.json", CONFIG),
+                ("src/a.tsx", "export const a = <b />;\n"),
+            ],
+        );
+        assert!(
+            run(&tsx, None)
+                .unwrap_err()
+                .contains("\"preserve\" or \"react-native\"")
+        );
+        let preserve = CONFIG.replace("\"sourceMap\": true", "\"sourceMap\": true, \"jsx\": \"preserve\"");
+        fs::write(tsx.join("tsconfig.json"), &preserve).unwrap();
+        assert_eq!(run(&tsx, None), Ok(0));
+        assert_eq!(
+            fs::read_to_string(tsx.join("dist/a.jsx")).unwrap(),
+            "export const a = <b />;\n//# sourceMappingURL=a.jsx.map"
+        );
+        fs::remove_file(tsx.join("package.json")).unwrap();
+        assert!(run(&tsx, None).unwrap_err().contains("CommonJS"));
+        fs::remove_dir_all(tsx).unwrap();
 
         let empty = project("empty", &[MODULE, ("tsconfig.json", CONFIG), ("src/note.txt", "")]);
         assert!(run(&empty, None).unwrap_err().contains("no TypeScript files"));

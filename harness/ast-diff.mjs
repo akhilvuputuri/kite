@@ -51,6 +51,9 @@ function leaf(node) {
     case K.NumericLiteral: return String(Number(node.text));
     case K.BigIntLiteral: return String(BigInt(node.text.replace(/n$/, "").replaceAll("_", "")));
     case K.RegularExpressionLiteral: return node.text;
+    // JSX text is compared as written, whitespace and entities included: it is the string
+    // the element gets at run time.
+    case K.JsxText: return JSON.stringify(node.text);
     // `import defer` is a field of the clause, not a child.
     case K.ImportClause: return node.phaseModifier ? K[node.phaseModifier] : undefined;
     // Operators and keywords these nodes hold as fields, not as child tokens.
@@ -81,8 +84,8 @@ function diff(x, y, fx, fy, px, py) {
   return null;
 }
 const walk = (dir, base = dir) => readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
-  entry.isDirectory() ? walk(join(dir, entry.name), base) : /\.m?js$/.test(entry.name) ? [join(dir, entry.name).slice(base.length + 1)] : []);
-const parse = (path) => ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.ESNext, true, ts.ScriptKind.JS);
+  entry.isDirectory() ? walk(join(dir, entry.name), base) : /\.(m?js|jsx)$/.test(entry.name) ? [join(dir, entry.name).slice(base.length + 1)] : []);
+const parse = (path) => ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.ESNext, true, path.endsWith(".jsx") ? ts.ScriptKind.JSX : ts.ScriptKind.JS);
 
 let same = 0;
 const differences = [];

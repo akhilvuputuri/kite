@@ -13,10 +13,10 @@ use oxc::allocator::{Allocator, TakeIn, Vec as ArenaVec};
 use oxc::ast::ast::{
     AccessorProperty, BindingIdentifier, Declaration, Decorator, ExportAllDeclaration, ExportDefaultDeclarationKind,
     ExportFromDeclaration, ExportSpecifier, Expression, IdentifierReference, ImportDeclaration,
-    ImportDeclarationSpecifier, ImportExpression, ImportMeta, ImportOrExportKind, ImportPhase, ModuleExportName,
-    Program, RegExpLiteral, Statement, TSEnumDeclaration, TSExportAssignment, TSExternalModuleDeclaration,
-    TSGlobalDeclaration, TSImportEqualsDeclaration, TSImportType, TSNamespaceDeclaration, TSNamespaceDeclarationBody,
-    VariableDeclaration, VariableDeclarationKind,
+    ImportDeclarationSpecifier, ImportExpression, ImportMeta, ImportOrExportKind, ImportPhase, JSXElement, JSXFragment,
+    ModuleExportName, Program, RegExpLiteral, Statement, TSEnumDeclaration, TSExportAssignment,
+    TSExternalModuleDeclaration, TSGlobalDeclaration, TSImportEqualsDeclaration, TSImportType, TSNamespaceDeclaration,
+    TSNamespaceDeclarationBody, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc::ast::builder::AstBuilder;
 use oxc::ast_visit::{Visit, walk};
@@ -57,6 +57,8 @@ pub struct Options {
     pub source_maps: SourceMaps,
     /// `inlineSources`: the map carries the TypeScript source.
     pub inline_sources: bool,
+    /// `jsx` is `preserve` or `react-native`: JSX in a `.tsx` file is written as it is.
+    pub keep_jsx: bool,
     /// `module` is unset, `es2015` or `es6` as written in the config. tsc then rewrites
     /// `export * as ns from "x"`, which ES2015 lacks, into an import and an export.
     pub es2015_modules: bool,
@@ -129,6 +131,8 @@ struct Scan {
     refused: Option<(Span, &'static str)>,
     specifiers: Vec<String>,
     import_meta: bool,
+    /// The file holds a JSX element or fragment.
+    jsx: bool,
 }
 
 impl Scan {
@@ -243,6 +247,16 @@ impl<'a> Visit<'a> for Scan {
             _ => {}
         }
         walk::walk_import_expression(self, it);
+    }
+
+    fn visit_jsx_element(&mut self, it: &JSXElement<'a>) {
+        self.jsx = true;
+        walk::walk_jsx_element(self, it);
+    }
+
+    fn visit_jsx_fragment(&mut self, it: &JSXFragment<'a>) {
+        self.jsx = true;
+        walk::walk_jsx_fragment(self, it);
     }
 
     fn visit_ts_import_type(&mut self, it: &TSImportType<'a>) {
@@ -580,6 +594,7 @@ pub fn scan_declaration(path: &Path, source: &str) -> Result<(Vec<String>, Vec<S
         refused: None,
         specifiers: Vec::new(),
         import_meta: false,
+        jsx: false,
     };
     scan.visit_program(&parsed.program);
     Ok((scan.specifiers, reference_paths(source)))
@@ -596,9 +611,9 @@ pub fn transpile(path: &Path, source: &str, options: Options) -> Result<Output, 
         )
     };
     let source_type = SourceType::from_path(path).map_err(|e| format!("{shown}: {e}"))?;
-    if source_type.is_jsx() {
+    if source_type.is_jsx() && !options.keep_jsx {
         return Err(format!(
-            "{shown}: kite build does not compile JSX yet; use tsc for this project"
+            "{shown}: kite build compiles JSX only when compilerOptions.jsx is \"preserve\" or \"react-native\"; use tsc for this project"
         ));
     }
     let allocator = Allocator::default();
@@ -619,6 +634,7 @@ pub fn transpile(path: &Path, source: &str, options: Options) -> Result<Output, 
         refused: None,
         specifiers: Vec::new(),
         import_meta: false,
+        jsx: false,
     };
     scan.visit_program(&program);
     if let Some((span, what)) = scan.refused {
@@ -640,6 +656,23 @@ pub fn transpile(path: &Path, source: &str, options: Options) -> Result<Output, 
             span,
             "an export of a `declare`d name, which tsc keeps although nothing defines it",
         ));
+    }
+    if scan.jsx && !options.verbatim_module_syntax {
+        // JSX counts as a use of `React` (the root of the JSX factory), which keeps an import
+        // of it. oxc goes by the name and tsc by what the name means where the JSX is, and
+        // a pragma comment names another factory: either way the two could elide differently.
+        if source.contains("@jsx") {
+            return Err(format!(
+                "{shown}: a JSX pragma comment (@jsx...) without verbatimModuleSyntax, which decides which imports \
+                 tsc keeps; use tsc for this project"
+            ));
+        }
+        if scoping.symbol_names().filter(|name| *name == "React").count() > 1 {
+            return Err(format!(
+                "{shown}: `React` is declared more than once, and JSX keeps an import of it only where it \
+                 means that import; use tsc for this project"
+            ));
+        }
     }
     // Nothing is lowered: only targets where tsc lowers nothing either are accepted.
     let mut transform = TransformOptions::from_target("esnext")?;
@@ -743,6 +776,7 @@ mod tests {
         source_maps: SourceMaps::None,
         inline_sources: false,
         es2015_modules: false,
+        keep_jsx: false,
     };
     const LOOSE: Options = Options {
         verbatim_module_syntax: false,
@@ -1029,6 +1063,44 @@ mod tests {
         assert!(compile("export const = ;\n", LOOSE).is_err());
         let error = transpile(Path::new("a.tsx"), "export const a = 1;\n", LOOSE).unwrap_err();
         assert!(error.contains("JSX"), "{error}");
+    }
+
+    #[test]
+    fn kept_jsx_only_loses_its_types() {
+        let tsx = |source: &str, options: Options| {
+            let options = Options {
+                keep_jsx: true,
+                ..options
+            };
+            transpile(Path::new("src/a.tsx"), source, options).map(|output| output.code)
+        };
+        let source = "import React from \"react\";\nimport { label, type P } from \"./p.js\";\n\
+            export const A = (p: P) => <a title='x\"y' data-x={label as string}>{p.n!} &amp; more   text<>{1}</></a>;\n\
+            export const G = <T,>(x: T) => x;\n";
+        let out = tsx(source, LOOSE).unwrap();
+        // React stays: the JSX uses it, as tsc counts it. The types go.
+        assert!(
+            out.starts_with("import React from \"react\";\nimport { label } from \"./p.js\";\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("<a title='x\"y' data-x={label}>{p.n} &amp; more   text<>{1}</></a>"),
+            "{out}"
+        );
+        assert!(out.contains("export const G = (x) => x;"), "{out}");
+        // Without JSX, an unused React import is dropped like any other.
+        assert_eq!(
+            tsx("import React from \"react\";\nexport const a = 1;\n", LOOSE).unwrap(),
+            "export const a = 1;\n"
+        );
+        // Where tsc and oxc could keep different imports, the file is refused.
+        for source in [
+            "/** @jsx h */\nimport { h } from \"preact\";\nexport const a = <b />;\n",
+            "import React from \"react\";\nexport const f = (React: unknown) => <b>{React}</b>;\n",
+        ] {
+            assert!(tsx(source, LOOSE).is_err(), "{source}");
+            assert!(tsx(source, VERBATIM).is_ok(), "{source}");
+        }
     }
 
     #[test]

@@ -53,6 +53,9 @@ differ 'a(); export {};' 'a();'
 differ 'if (a) { let b; }' 'if (a) let b;'
 differ 'class A { static x = 1; }' 'class A { x = 1; }'
 differ 'let a = 1;' 'const a = 1;'
+equal 'const a = (<a b="1">{c}</a>);' 'const a = <a b="1">{c}</a>;'
+differ 'const a = <a b="1">x  y</a>;' 'const a = <a b="1">x y</a>;'
+differ 'const a = <a>x &amp; y</a>;' 'const a = <a>x & y</a>;'
 
 failed=0
 for fixture in "$@"; do

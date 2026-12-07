@@ -1,0 +1,5 @@
+{
+  // react-native keeps JSX as written and writes .js; with verbatimModuleSyntax a JSX pragma is fine.
+  "compilerOptions": { "target": "ES2022", "module": "ESNext", "jsx": "react-native", "verbatimModuleSyntax": true, "strict": true, "rootDir": "src", "outDir": "dist", "sourceMap": true, "skipLibCheck": true, "types": [] },
+  "include": ["src"]
+}

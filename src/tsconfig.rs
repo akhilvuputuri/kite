@@ -19,6 +19,9 @@ pub struct Project {
     pub options: Options,
     /// `module` is a Node mode, where a file's package decides whether it is an ES module.
     pub node_modules_format: bool,
+    /// The extension a `.tsx` file is written with, when `jsx` keeps JSX as written:
+    /// `jsx` for `preserve`, `js` for `react-native`. `None` refuses `.tsx` files.
+    pub jsx_extension: Option<&'static str>,
     /// `moduleDetection` is `auto`, under which an `.mts` file is a module by its name.
     pub auto_detection: bool,
     /// `baseUrl`, which bare module names may be relative to.
@@ -467,6 +470,22 @@ pub fn load_project(config: &Path, skip_declarations: bool) -> Result<Project, S
             "kite build compiles each file on its own, so isolatedModules or verbatimModuleSyntax must be on",
         ));
     }
+    // `preserve` and `react-native` keep JSX as written; the other modes rewrite it, and a
+    // .tsx file is refused under them.
+    let jsx_extension = match text("jsx").as_deref() {
+        Some("preserve") => Some("jsx"),
+        Some("react-native") => Some("js"),
+        _ => None,
+    };
+    if jsx_extension.is_some() && !verbatim {
+        // These name the factory whose root JSX counts as a use of, which decides the imports
+        // tsc keeps; kite build only reproduces the default, `React`.
+        for key in ["jsxFactory", "jsxFragmentFactory", "reactNamespace", "jsxImportSource"] {
+            if raw.options.contains_key(key) {
+                return Err(refuse(&format!("{key} is not supported without verbatimModuleSyntax")));
+            }
+        }
+    }
     let source_maps = match (flag("inlineSourceMap"), flag("sourceMap")) {
         (true, _) => SourceMaps::Inline,
         (false, true) => SourceMaps::File,
@@ -530,8 +549,10 @@ pub fn load_project(config: &Path, skip_declarations: bool) -> Result<Project, S
             inline_sources: flag("inlineSources"),
             // tsc reads the option as written here, not the module kind it defaults to.
             es2015_modules: ["es2015", "es6"].contains(&module.as_str()),
+            keep_jsx: jsx_extension.is_some(),
         },
         node_modules_format,
+        jsx_extension,
         auto_detection: detection == "auto",
         base_url,
         paths,
@@ -770,10 +791,37 @@ mod tests {
                 &format!("{ok}, \"rewriteRelativeImportExtensions\": true"),
                 "rewriteRelativeImportExtensions",
             ),
+            (
+                &format!("{ok}, \"jsx\": \"preserve\", \"jsxFactory\": \"h\""),
+                "jsxFactory is not supported without verbatimModuleSyntax",
+            ),
+            (
+                &format!("{ok}, \"jsx\": \"react-native\", \"jsxImportSource\": \"preact\""),
+                "jsxImportSource",
+            ),
         ] {
             let error = refusal(options);
             assert!(error.contains(expected), "{options}: {error}");
         }
+
+        // JSX kept as written: preserve writes .jsx, react-native .js, the rest refuse .tsx.
+        let jsx = |options: &str| {
+            t.write(
+                "tsconfig.json",
+                &format!("{{ \"compilerOptions\": {{ {ok}{options} }} }}"),
+            );
+            load_project(&t.0.join("tsconfig.json"), false).unwrap()
+        };
+        let preserve = jsx(", \"jsx\": \"preserve\"");
+        assert_eq!(preserve.jsx_extension, Some("jsx"));
+        assert!(preserve.options.keep_jsx);
+        assert_eq!(jsx(", \"jsx\": \"React-Native\"").jsx_extension, Some("js"));
+        assert_eq!(jsx(", \"jsx\": \"react-jsx\"").jsx_extension, None);
+        assert_eq!(jsx("").jsx_extension, None);
+        assert_eq!(
+            jsx(", \"jsx\": \"preserve\", \"verbatimModuleSyntax\": true, \"jsxFactory\": \"h\"").jsx_extension,
+            Some("jsx")
+        );
 
         t.write(
             "tsconfig.json",
