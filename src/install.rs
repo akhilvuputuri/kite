@@ -598,7 +598,9 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
 
     // The packages to (re)place: everything for ci, only what differs from
     // the installed tree for install.
-    let mut removed = 0usize;
+    // Packages removed from node_modules, and those of them npm's diff
+    // counts as removals (an omitted package is not).
+    let (mut removed, mut diff_removed) = (0usize, 0usize);
     // Packages to remove after every download succeeded, with their bins.
     let mut gone: Vec<(String, Vec<(String, String)>)> = Vec::new();
     // The bins each replaced package had before, removed when it is placed.
@@ -625,9 +627,9 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
                 .collect();
             unwanted.sort_by_key(|loc| depth(loc));
             for loc in unwanted {
-                // npm counts these in its diff unless they are only omitted.
+                removed += 1;
                 if !in_lockfile.contains(loc.as_str()) {
-                    removed += 1;
+                    diff_removed += 1;
                 }
                 gone.push((loc.clone(), actual[loc].bins.clone()));
             }
@@ -994,7 +996,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
     write_hidden_lockfile(dir, &lock, &plan).map_err(|e| format!("writing node_modules/.package-lock.json: {e}"))?;
 
     mark("hidden-lock");
-    let any_change = !changed.is_empty() || removed > 0;
+    let any_change = !changed.is_empty() || diff_removed > 0;
     let root_lifecycle = matches!(mode, Mode::Clean | Mode::Incremental { root_scripts: true, .. });
     if !opts.ignore_scripts {
         if any_change {

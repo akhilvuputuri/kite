@@ -37,6 +37,7 @@ Usage:
   kite [options] ci [--omit=dev|optional|peer]... [--ignore-scripts]
   kite [options] fetch [--omit=dev|optional|peer]...
   kite [options] install [pkg[@spec]...] [-D|-O|-P|--save-peer] [-E] [--lockfile-only]
+                 [--omit=dev|optional|peer]... [--ignore-scripts]
   kite [options] uninstall <pkg>... [--lockfile-only]
   kite [options] update [pkg...] [--lockfile-only]
   kite [options] run [--silent] [--if-present] [--ignore-scripts] <script> [--] [args...]
