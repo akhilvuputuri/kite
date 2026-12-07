@@ -6,6 +6,10 @@ use std::thread;
 use std::time::Duration;
 
 use ureq::Agent;
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::DefaultConnector;
+
+use crate::dns::CachingResolver;
 
 pub const REGISTRY: &str = "https://registry.npmjs.org/";
 const MAX_BODY: u64 = 1 << 30;
@@ -69,7 +73,7 @@ fn agent() -> &'static Agent {
 }
 
 fn build_agent(roots: ureq::tls::RootCerts, proxy: Option<ureq::Proxy>) -> Agent {
-    Agent::config_builder()
+    let config = Agent::config_builder()
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_body(Some(Duration::from_secs(300)))
@@ -79,8 +83,13 @@ fn build_agent(roots: ureq::tls::RootCerts, proxy: Option<ureq::Proxy>) -> Agent
         // Keep one warm connection per download worker.
         .max_idle_connections(256)
         .max_idle_connections_per_host(128)
-        .build()
-        .into()
+        .build();
+    // The process has one agent, so its cache is the process's cache.
+    Agent::with_parts(
+        config,
+        DefaultConnector::default(),
+        CachingResolver::new(DefaultResolver::default()),
+    )
 }
 
 #[derive(Debug)]
