@@ -16,6 +16,7 @@ use std::thread;
 use serde_json::{Map, Value};
 
 use super::extract;
+use super::npa::{self, Spec};
 use super::packument::{Packument, PickMeta};
 use crate::fetch;
 use crate::semver::{Range, Version};
@@ -25,22 +26,37 @@ pub const NPM_VERSION: &str = "10.9.9";
 
 type Slot = Result<Arc<Packument>, String>;
 
+enum Job {
+    /// Fetch a packument; `true` when only speculation wants it.
+    Fetch(String, bool),
+    /// Guess the version of `.0` that `.2` will pick in this packument and
+    /// prefetch its dependencies.
+    Speculate(String, Arc<Packument>, String),
+}
+
 struct Shared {
     done: Mutex<HashMap<String, Slot>>,
-    /// Names requested but not finished (queued or being fetched).
-    pending: Mutex<HashSet<String>>,
-    queue: Mutex<VecDeque<String>>,
+    /// Names queued or being fetched, each with whether the resolver (not
+    /// just speculation) wants it.
+    pending: Mutex<HashMap<String, bool>>,
+    queue: Mutex<VecDeque<Job>>,
     /// Signals new queue items (paired with `queue`).
     queued: Condvar,
     /// Signals finished fetches (paired with `done`).
     finished: Condvar,
     cache_dir: PathBuf,
+    before: Option<String>,
+    /// Specs to speculate on once the named packument, being fetched,
+    /// arrives (paired with `done`: always locked after it).
+    hints: Mutex<HashMap<String, Vec<String>>>,
+    /// `(name, spec)` pairs already hinted, so the crawl ends.
+    hinted: Mutex<HashSet<(String, String)>>,
 }
 
 pub struct Registry {
     shared: Arc<Shared>,
     started: Mutex<bool>,
-    pub before: Option<String>,
+    before: Option<String>,
 }
 
 const WORKERS: usize = 24;
@@ -64,18 +80,21 @@ impl Registry {
         Registry {
             shared: Arc::new(Shared {
                 done: Mutex::new(HashMap::new()),
-                pending: Mutex::new(HashSet::new()),
+                pending: Mutex::new(HashMap::new()),
                 queue: Mutex::new(VecDeque::new()),
                 queued: Condvar::new(),
                 finished: Condvar::new(),
                 cache_dir,
+                before: before.clone(),
+                hints: Mutex::new(HashMap::new()),
+                hinted: Mutex::new(HashSet::new()),
             }),
             started: Mutex::new(false),
             before,
         }
     }
 
-    fn load(cache_dir: &PathBuf, name: &str) -> Result<Packument, String> {
+    fn load(cache_dir: &PathBuf, name: &str, attempts: u32) -> Result<Packument, String> {
         let safe: String = name.replace('/', "%2f");
         let body_path = cache_dir.join(format!("{safe}.json"));
         let meta_path = cache_dir.join(format!("{safe}.etag"));
@@ -121,7 +140,12 @@ impl Registry {
         let write_meta = |tag: Option<&str>| {
             let _ = fs::write(&meta_path, format!("{}\n{}", tag.unwrap_or(""), now_secs()));
         };
-        match fetch::get_revalidate(&url, "application/json", if cached { etag.as_deref() } else { None }) {
+        match fetch::get_revalidate(
+            &url,
+            "application/json",
+            if cached { etag.as_deref() } else { None },
+            attempts,
+        ) {
             Ok(fetch::Revalidated::NotModified) => {
                 write_meta(etag.as_deref());
                 read_cached(etag.as_deref())
@@ -168,59 +192,41 @@ impl Registry {
             let shared = Arc::clone(&self.shared);
             thread::spawn(move || {
                 loop {
-                    let name = {
+                    let job = {
                         let mut q = shared.queue.lock().unwrap();
                         loop {
-                            if let Some(n) = q.pop_front() {
-                                break n;
+                            if let Some(j) = q.pop_front() {
+                                break j;
                             }
                             q = shared.queued.wait(q).unwrap();
                         }
                     };
-                    let result = Registry::load(&shared.cache_dir, &name).map(Arc::new);
-                    shared.done.lock().unwrap().insert(name.clone(), result);
-                    shared.pending.lock().unwrap().remove(&name);
-                    shared.finished.notify_all();
+                    match job {
+                        Job::Fetch(name, speculative) => shared.fetch(name, speculative),
+                        Job::Speculate(name, doc, spec) => shared.speculate(&name, &doc, &spec),
+                    }
                 }
             });
         }
     }
 
-    fn enqueue(&self, name: &str, front: bool) {
-        if self.shared.done.lock().unwrap().contains_key(name) {
-            return;
-        }
-        if !self.shared.pending.lock().unwrap().insert(name.to_string()) {
-            if front {
-                // Move an already-queued name to the front.
-                let mut q = self.shared.queue.lock().unwrap();
-                if let Some(i) = q.iter().position(|n| n == name) {
-                    let n = q.remove(i).unwrap();
-                    q.push_front(n);
-                }
-            }
-            return;
-        }
+    /// Queues dependencies, as `(name, spec)` from a manifest, for fetching
+    /// in the background. Each spec also seeds speculation: when its
+    /// packument is here, the version it will probably resolve to is picked
+    /// and that version's dependencies are queued in turn, so metadata
+    /// fetching runs ahead of the resolver instead of one level at a time.
+    /// A wrong guess costs at most some requests; what the resolver later
+    /// asks for and gets is unchanged.
+    pub fn prefetch(&self, deps: impl IntoIterator<Item = (String, String)>) {
         self.start_workers();
-        let mut q = self.shared.queue.lock().unwrap();
-        if front {
-            q.push_front(name.to_string());
-        } else {
-            q.push_back(name.to_string());
-        }
-        drop(q);
-        self.shared.queued.notify_all();
-    }
-
-    /// Queues `names` for fetching in the background.
-    pub fn prefetch(&self, names: impl IntoIterator<Item = String>) {
-        for name in names {
-            self.enqueue(&name, false);
+        for (name, spec) in deps {
+            self.shared.want(&name, &spec, true);
         }
     }
 
     pub fn packument(&self, name: &str) -> Result<Arc<Packument>, String> {
-        self.enqueue(name, true);
+        self.start_workers();
+        self.shared.enqueue(name, true, false);
         let mut done = self.shared.done.lock().unwrap();
         loop {
             if let Some(r) = done.get(name) {
@@ -234,6 +240,157 @@ impl Registry {
     /// range. Returns the chosen version's manifest.
     pub fn pick(&self, packument: &Packument, wanted: &PickSpec) -> Result<Map<String, Value>, String> {
         pick(self.before.as_deref(), packument, wanted)
+    }
+}
+
+impl Shared {
+    /// Queues a fetch of `name` unless it is loaded or pending. A
+    /// speculative request does not mark a pending fetch as wanted.
+    fn enqueue(&self, name: &str, front: bool, speculative: bool) {
+        if self.done.lock().unwrap().contains_key(name) {
+            return;
+        }
+        let mut pending = self.pending.lock().unwrap();
+        if let Some(wanted) = pending.get_mut(name) {
+            *wanted |= !speculative;
+            drop(pending);
+            if front {
+                // Move an already-queued name to the front.
+                let mut q = self.queue.lock().unwrap();
+                if let Some(i) = q.iter().position(|j| matches!(j, Job::Fetch(n, _) if n == name)) {
+                    let j = q.remove(i).unwrap();
+                    q.push_front(j);
+                }
+            }
+            return;
+        }
+        pending.insert(name.to_string(), !speculative);
+        drop(pending);
+        self.push(Job::Fetch(name.to_string(), speculative), front);
+    }
+
+    fn push(&self, job: Job, front: bool) {
+        let mut q = self.queue.lock().unwrap();
+        if front {
+            q.push_front(job);
+        } else {
+            q.push_back(job);
+        }
+        drop(q);
+        self.queued.notify_all();
+    }
+
+    fn fetch(&self, name: String, speculative: bool) {
+        // A guess gets one attempt and leaves no trace when it fails: a
+        // failing or unreachable name must not hold a worker through the
+        // retry delays, and a transient error must not be cached for a
+        // packument the resolver later needs.
+        let attempts = if speculative { 1 } else { fetch::ATTEMPTS };
+        let result = Registry::load(&self.cache_dir, &name, attempts).map(Arc::new);
+        if speculative && result.is_err() {
+            let mut pending = self.pending.lock().unwrap();
+            if pending.get(&name) == Some(&true) {
+                // The resolver asked for it meanwhile: fetch it properly.
+                drop(pending);
+                self.push(Job::Fetch(name, false), true);
+            } else {
+                pending.remove(&name);
+                drop(pending);
+                self.hints.lock().unwrap().remove(&name);
+            }
+            return;
+        }
+        let specs = {
+            let mut done = self.done.lock().unwrap();
+            // Taken under `done`, so a hint added concurrently is either
+            // here or sees the packument in `done`.
+            let specs = self.hints.lock().unwrap().remove(&name).unwrap_or_default();
+            done.insert(name.clone(), result.clone());
+            specs
+        };
+        self.pending.lock().unwrap().remove(&name);
+        self.finished.notify_all();
+        if let Ok(doc) = result {
+            for spec in specs {
+                self.speculate(&name, &doc, &spec);
+            }
+        }
+    }
+
+    /// `name` is wanted with `spec` (as written in a manifest), by the
+    /// resolver itself or (`direct` false) only by speculation.
+    fn want(&self, name: &str, spec: &str, direct: bool) {
+        match npa::parse(name, spec) {
+            // The real name is fetched; guessing through an alias is not
+            // worth the bookkeeping.
+            Ok(Spec::Alias { name: real, .. }) => self.enqueue(&real, false, !direct),
+            Ok(Spec::Directory { .. }) | Err(_) => {}
+            Ok(_) => {
+                if direct {
+                    self.enqueue(name, false, false);
+                }
+                self.hint(name, spec);
+            }
+        }
+    }
+
+    fn hint(&self, name: &str, spec: &str) {
+        if !self.hinted.lock().unwrap().insert((name.to_string(), spec.to_string())) {
+            return;
+        }
+        let done = self.done.lock().unwrap();
+        match done.get(name) {
+            Some(Ok(doc)) => {
+                let job = Job::Speculate(name.to_string(), Arc::clone(doc), spec.to_string());
+                drop(done);
+                self.push(job, false);
+            }
+            Some(Err(_)) => {}
+            None => {
+                self.hints
+                    .lock()
+                    .unwrap()
+                    .entry(name.to_string())
+                    .or_default()
+                    .push(spec.to_string());
+                drop(done);
+                self.enqueue(name, false, true);
+            }
+        }
+    }
+
+    /// Picks what `spec` will probably resolve to in `doc` and wants that
+    /// version's dependencies. The resolver may still choose otherwise (an
+    /// existing node can satisfy the edge, a peer can conflict); then the
+    /// guess only fetched extra metadata.
+    fn speculate(&self, name: &str, doc: &Packument, spec: &str) {
+        let wanted = match npa::parse(name, spec) {
+            Ok(Spec::Range { range }) => PickSpec::Range(range),
+            Ok(Spec::Version { version }) => PickSpec::Version(version),
+            Ok(Spec::Tag { tag }) => PickSpec::Tag(tag),
+            _ => return,
+        };
+        let Ok(m) = pick(self.before.as_deref(), doc, &wanted) else {
+            return;
+        };
+        let optional_peer = |dep: &str| {
+            m.get("peerDependenciesMeta")
+                .and_then(|x| x.get(dep))
+                .and_then(|x| x.get("optional"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        };
+        for field in ["dependencies", "optionalDependencies", "peerDependencies"] {
+            let Some(deps) = m.get(field).and_then(Value::as_object) else {
+                continue;
+            };
+            for (dep, s) in deps {
+                if field == "peerDependencies" && optional_peer(dep) {
+                    continue;
+                }
+                self.want(dep, s.as_str().unwrap_or(""), false);
+            }
+        }
     }
 }
 
@@ -465,7 +622,7 @@ mod tests {
         }
 
         fn load(&self) -> Result<Packument, String> {
-            Registry::load(&self.dir, "pkg")
+            Registry::load(&self.dir, "pkg", fetch::ATTEMPTS)
         }
 
         fn extract(&self) -> PathBuf {
@@ -567,5 +724,65 @@ mod tests {
         fs::create_dir_all(c.extract()).unwrap();
         assert_eq!(version_of(&c.load().unwrap(), "*", None), "2.0.0");
         assert_eq!(version_of(&c.load().unwrap(), "*", None), "2.0.0");
+    }
+
+    fn loaded(reg: &Registry) -> Vec<String> {
+        let mut names: Vec<String> = reg.shared.done.lock().unwrap().keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Waits until the background workers have loaded `want` (or a few
+    /// seconds have passed) and returns what they loaded.
+    fn wait_for(reg: &Registry, want: &[&str]) -> Vec<String> {
+        for _ in 0..500 {
+            let names = loaded(reg);
+            if want.iter().all(|w| names.iter().any(|n| n == w)) {
+                return names;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        loaded(reg)
+    }
+
+    #[test]
+    fn prefetch_follows_the_likely_versions_transitively() {
+        let c = Cache::new("speculate");
+        let put = |name: &str, versions: &str| {
+            let doc = format!(r#"{{"name":"{name}","dist-tags":{{"latest":"1.0.0"}},"versions":{versions}}}"#);
+            fs::write(c.dir.join(format!("{name}.json")), doc).unwrap();
+            fs::write(c.dir.join(format!("{name}.etag")), format!("\n{}", now_secs())).unwrap();
+        };
+        put(
+            "a",
+            r#"{"1.0.0":{"version":"1.0.0","dependencies":{"b":"^1","alias":"npm:d@1"}}}"#,
+        );
+        put(
+            "b",
+            r#"{"1.0.0":{"version":"1.0.0","dependencies":{"c":"1.0.0"},
+                "peerDependencies":{"e":"1","f":"1"},"peerDependenciesMeta":{"f":{"optional":true}}},
+               "2.0.0":{"version":"2.0.0","dependencies":{"x":"1"}}}"#,
+        );
+        put(
+            "c",
+            r#"{"1.0.0":{"version":"1.0.0","dependencies":{"local":"file:../local"}}}"#,
+        );
+        put("d", r#"{"1.0.0":{"version":"1.0.0"}}"#);
+        put("e", r#"{"1.0.0":{"version":"1.0.0"}}"#);
+        let reg = Registry::new(c.dir.clone(), None);
+        reg.prefetch([("a".to_string(), "^1".to_string())]);
+        // a -> b@^1 (1.0.0) -> c and the required peer e; the alias fetches
+        // d. Not x (only b@2 needs it), not the optional peer f, not the
+        // directory dependency.
+        assert_eq!(wait_for(&reg, &["a", "b", "c", "d", "e"]), ["a", "b", "c", "d", "e"]);
+        thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(loaded(&reg), ["a", "b", "c", "d", "e"]);
+        // A packument already loaded is speculated on for a new spec too.
+        put("x", r#"{"1.0.0":{"version":"1.0.0"}}"#);
+        reg.prefetch([("b".to_string(), "2".to_string())]);
+        assert!(wait_for(&reg, &["x"]).contains(&"x".to_string()));
+        // What the resolver gets is what it would have loaded itself.
+        let b = reg.packument("b").unwrap();
+        assert_eq!(version_of(&b, "^1", None), "1.0.0");
     }
 }
