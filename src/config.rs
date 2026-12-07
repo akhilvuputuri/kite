@@ -7,7 +7,10 @@
 //! produces a different result.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use crate::proxy::ProxyConfig;
+use crate::tls::Setting;
 
 #[derive(Clone, Debug, Default)]
 pub struct Config {
@@ -16,6 +19,14 @@ pub struct Config {
     pub omit_peer: bool,
     pub ignore_scripts: bool,
     pub save_exact: bool,
+    pub net: Net,
+}
+
+/// Settings for registry connections; see `tls` and `proxy`.
+#[derive(Clone, Debug, Default)]
+pub struct Net {
+    pub cafile: Option<Setting<PathBuf>>,
+    pub proxy: ProxyConfig,
 }
 
 /// Command-line settings, the highest configuration layer.
@@ -55,14 +66,11 @@ const HARMLESS: &[&str] = &[
     "logs-dir",
     "logs-max",
     "maxsockets",
-    "noproxy",
     "npm-version",
     "prefer-offline",
     "prefer-online",
     "prefix",
     "progress",
-    "proxy",
-    "https-proxy",
     "sign-git-commit",
     "sign-git-tag",
     "unicode",
@@ -88,6 +96,56 @@ fn parse_bool(key: &str, value: &str) -> Result<bool, String> {
     }
 }
 
+/// @npmcli/config env-replace: `${NAME}` becomes the variable's value, or
+/// stays as written when the variable is unset. A run of backslashes
+/// before it is halved; an odd run also keeps the expression as written.
+fn env_replace(text: &str, env: &dyn Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("${") {
+        let before = &rest[..at];
+        let after = &rest[at + 2..];
+        let name_len = after
+            .find(['$', '{', '}'])
+            .filter(|&e| e > 0 && after.as_bytes()[e] == b'}');
+        let Some(name_len) = name_len else {
+            out.push_str(&rest[..at + 1]);
+            rest = &rest[at + 1..];
+            continue;
+        };
+        let name = &after[..name_len];
+        let escapes = before.len() - before.trim_end_matches('\\').len();
+        out.push_str(&before[..before.len() - escapes]);
+        out.push_str(&"\\".repeat(escapes / 2));
+        match env(name).filter(|_| escapes.is_multiple_of(2)) {
+            Some(value) => out.push_str(&value),
+            None => {
+                out.push_str("${");
+                out.push_str(name);
+                out.push('}');
+            }
+        }
+        rest = &after[name_len + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn process_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// npm's path-typed settings: `~/` is the home folder, anything else is
+/// resolved against the current folder.
+fn config_path(value: &str) -> PathBuf {
+    if let Some(rest) = value.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    std::path::absolute(value).unwrap_or_else(|_| PathBuf::from(value))
+}
+
 /// `.npmrc` lines are `key = value`; `;` and `#` start comments.
 fn parse_npmrc(text: &str, source: &str, out: &mut BTreeMap<String, (String, String)>) {
     for line in text.lines() {
@@ -99,11 +157,11 @@ fn parse_npmrc(text: &str, source: &str, out: &mut BTreeMap<String, (String, Str
             Some((k, v)) => (k.trim(), v.trim()),
             None => (line, "true"),
         };
-        let key = key.trim_end_matches("[]").to_ascii_lowercase();
-        let value = value.trim_matches('"').to_string();
+        let key = env_replace(key.trim_end_matches("[]"), &process_env).to_ascii_lowercase();
+        let value = env_replace(value.trim_matches('"'), &process_env);
         // Later sources override earlier ones, except list keys accumulate.
         match out.get_mut(&key) {
-            Some(existing) if key == "omit" || key == "include" => {
+            Some(existing) if key == "omit" || key == "include" || key == "noproxy" => {
                 existing.0.push(',');
                 existing.0.push_str(&value);
             }
@@ -196,6 +254,7 @@ impl Config {
                     Some(rest) => format!("_{}", rest.replace('_', "-")),
                     None => name.replace('_', "-"),
                 };
+                let value = env_replace(&value, &process_env);
                 env_layer.insert(name, (value, format!("environment variable {key}")));
             }
         }
@@ -236,6 +295,26 @@ impl Config {
                 "optional" => optional = Some(parse_bool(key, value)?),
                 "ignore-scripts" => c.ignore_scripts = parse_bool(key, value)?,
                 "save-exact" => c.save_exact = parse_bool(key, value)?,
+                "cafile" => {
+                    c.net.cafile = Some(value.trim())
+                        .filter(|v| !v.is_empty() && *v != "null")
+                        .map(|v| Setting {
+                            value: config_path(v),
+                            source: source.clone(),
+                        })
+                }
+                "https-proxy" | "proxy" | "noproxy" => {
+                    let setting = Some(Setting {
+                        value: value.trim().to_string(),
+                        source: source.clone(),
+                    });
+                    match key.as_str() {
+                        "https-proxy" => c.net.proxy.https_proxy = setting,
+                        "proxy" => c.net.proxy.proxy = setting,
+                        _ => c.net.proxy.noproxy = setting,
+                    }
+                }
+                "strict-ssl" if parse_bool(key, value)? => {}
                 "save" | "package-lock" | "bin-links" if parse_bool(key, value)? => {}
                 "engine-strict" | "legacy-bundling" | "global-style" if !parse_bool(key, value)? => {}
                 "save-prefix" if value == "^" => {}
@@ -306,5 +385,47 @@ mod tests {
         assert_eq!(m["omit"].0, "dev,optional");
         assert_eq!(m["fund"].0, "false");
         assert!(m.contains_key("//registry.npmjs.org/:_authtoken"));
+    }
+
+    #[test]
+    fn replaces_environment_references_as_npm_does() {
+        let env = |k: &str| (k == "CERTS").then(|| "/etc/certs".to_string());
+        assert_eq!(env_replace("${CERTS}/ca.pem", &env), "/etc/certs/ca.pem");
+        assert_eq!(env_replace("a${UNSET}b", &env), "a${UNSET}b");
+        assert_eq!(env_replace("\\${CERTS}", &env), "${CERTS}");
+        assert_eq!(env_replace("\\\\${CERTS}", &env), "\\/etc/certs");
+        assert_eq!(env_replace("\\\\\\${CERTS}", &env), "\\${CERTS}");
+        assert_eq!(env_replace("${}${C${CERTS}", &env), "${}${C/etc/certs");
+        assert_eq!(env_replace("plain $ { }", &env), "plain $ { }");
+    }
+
+    #[test]
+    fn reads_cafile_and_proxy_settings() {
+        let dir = std::env::temp_dir().join(format!("kite-config-net-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".npmrc"),
+            "cafile=certs/ca.pem\nproxy=http://proxy.example:3128\nstrict-ssl=true\nnoproxy[]=a.example\n",
+        )
+        .unwrap();
+        // The environment layer may set these keys where the test runs.
+        let env_sets = |k: &str| std::env::vars().any(|(n, _)| n.eq_ignore_ascii_case(&format!("npm_config_{k}")));
+        let c = Config::load(&dir, &Cli::default()).unwrap();
+        if !env_sets("cafile") {
+            let cafile = c.net.cafile.unwrap();
+            assert_eq!(cafile.value, std::path::absolute("certs/ca.pem").unwrap());
+            assert!(cafile.source.starts_with("project .npmrc"), "{}", cafile.source);
+        }
+        if !env_sets("proxy") {
+            assert_eq!(c.net.proxy.proxy.unwrap().value, "http://proxy.example:3128");
+        }
+        std::fs::write(
+            dir.join(".npmrc"),
+            "ca=\"-----BEGIN CERTIFICATE-----\"\nstrict-ssl=false\n",
+        )
+        .unwrap();
+        let e = Config::load(&dir, &Cli::default()).unwrap_err();
+        assert!(e.contains("ca=") && e.contains("strict-ssl=false"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

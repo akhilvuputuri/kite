@@ -440,24 +440,10 @@ fn unchanged(dir: &Path, e: &Entry, actual: &Actual, bins: &[(String, String)]) 
     }
 }
 
-pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Result<(), String> {
-    let started = Instant::now();
-    // Configuration errors must surface before node_modules is touched.
-    let network_concurrency = network_concurrency()?;
-    let timing = std::env::var_os("KITE_TIMING").is_some();
-    let mut last = Instant::now();
-    let mut mark = |label: &str| {
-        if timing {
-            eprintln!("kite: {label:<14} {:>7.1} ms", last.elapsed().as_secs_f64() * 1000.0);
-            last = Instant::now();
-        }
-    };
-    let dir = &opts.dir;
-    let manifest = read_manifest(dir)?;
-    let mut lock = Lockfile::read(&dir.join("package-lock.json"))?;
-    lock.root().ok_or("lockfile has no root entry (\"\")")?;
-    // npm ci's ideal tree decides validity and the dependency flags.
-    let ideal = crate::resolve::ci_ideal_flags(dir, &lock, &opts.store)?;
+/// Applies npm ci's ideal tree (from `ci_ideal_flags`, which already
+/// refused a lockfile out of sync with the root manifest) to the lockfile,
+/// and refuses entries kite cannot install.
+fn check_lockfile(lock: &mut Lockfile, ideal: &HashMap<String, crate::resolve::NodeFlags>) -> Result<(), String> {
     // Extraneous lockfile entries are pruned from the ideal tree, so they
     // are not installed.
     lock.entries.retain(|e| e.is_root() || ideal.contains_key(&e.path));
@@ -489,19 +475,88 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
         }
     }
     for e in &lock.entries {
-        if e.link && link_target(&lock, e).is_none() {
+        if e.link && link_target(lock, e).is_none() {
             return Err(format!(
                 "{}: link target {:?} is not in the lockfile",
                 e.path, e.resolved
             ));
         }
     }
+    Ok(())
+}
+
+/// `kite fetch`: fills the store with every package `kite ci` would
+/// install from `package-lock.json` on this platform, and writes nothing
+/// in the project, so an image layer that depends on the lockfile alone
+/// can hold the downloads. The lockfile is checked as `kite ci` checks it,
+/// against package.json when it is there and otherwise against the
+/// lockfile's own root entry, which npm writes from package.json.
+pub fn fetch(dir: &Path, store_root: &Path, omit: &Omit, quiet: bool) -> Result<(), String> {
+    let started = Instant::now();
+    let network_concurrency = network_concurrency()?;
+    let mut lock = Lockfile::read(&dir.join("package-lock.json"))?;
+    let root = lock.root().ok_or("lockfile has no root entry (\"\")")?.raw.clone();
+    let ideal = if dir.join("package.json").exists() {
+        crate::resolve::ci_ideal_flags(dir, &lock, store_root)?
+    } else {
+        crate::resolve::ci_ideal_flags_for(dir, root, &lock, store_root)?
+    };
+    check_lockfile(&mut lock, &ideal)?;
+    let plan = plan(&lock, omit, &Platform::current())?;
+    let mut unique: Vec<(Integrity, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for &i in &plan.install {
+        let e = &lock.entries[i];
+        if e.link {
+            continue;
+        }
+        let integrity =
+            Integrity::parse(e.integrity.as_deref().unwrap_or_default()).map_err(|m| format!("{}: {m}", e.path))?;
+        if seen.insert(integrity.store_key()) {
+            unique.push((integrity, e.resolved.clone().unwrap_or_default()));
+        }
+    }
+    let store = Store::new(store_root.to_path_buf(), current_umask());
+    let downloaded = pool::map(&unique, network_concurrency, |(integrity, url)| {
+        store.ensure(integrity, url).map(|p| p.downloaded)
+    })?;
+    if !quiet {
+        eprintln!(
+            "kite: {} packages in the store ({} downloaded) in {:.2}s",
+            downloaded.len(),
+            downloaded.iter().filter(|d| **d).count(),
+            started.elapsed().as_secs_f64()
+        );
+    }
+    Ok(())
+}
+
+pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Result<(), String> {
+    let started = Instant::now();
+    // Configuration errors must surface before node_modules is touched.
+    let network_concurrency = network_concurrency()?;
+    let link_mode = crate::link_policy::from_env()?;
+    let timing = std::env::var_os("KITE_TIMING").is_some();
+    let mut last = Instant::now();
+    let mut mark = |label: &str| {
+        if timing {
+            eprintln!("kite: {label:<14} {:>7.1} ms", last.elapsed().as_secs_f64() * 1000.0);
+            last = Instant::now();
+        }
+    };
+    let dir = &opts.dir;
+    let manifest = read_manifest(dir)?;
+    let mut lock = Lockfile::read(&dir.join("package-lock.json"))?;
+    lock.root().ok_or("lockfile has no root entry (\"\")")?;
+    let ideal = crate::resolve::ci_ideal_flags(dir, &lock, &opts.store)?;
+    check_lockfile(&mut lock, &ideal)?;
 
     mark("validate");
     let platform = Platform::current();
     let umask = current_umask();
     let mut plan = plan(&lock, &opts.omit, &platform)?;
     let store = Store::new(opts.store.clone(), umask);
+    let policy = crate::link_policy::Policy::decide(link_mode, &opts.store, &dir.join("node_modules"), opts.quiet);
 
     let bins_of = |e: &Entry| -> Vec<(String, String)> {
         if e.link {
@@ -678,7 +733,8 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
                 return std::os::unix::fs::symlink(&rel, &dest).map_err(|err| format!("{}: {err}", dest.display()));
             }
             let pkg = pkg.expect("registry packages are stored before placing");
-            link::materialize(&pkg.dir, &pkg.files, &dest, umask, e.has_install_script, &|| {
+            let how = policy.for_entry(pkg.downloaded);
+            link::materialize(&pkg.dir, &pkg.files, &dest, umask, e.has_install_script, how, &|| {
                 crate::store::mark_linked(&pkg.dir)
             })
             .map_err(|err| format!("{}: {err}", e.path))
@@ -1178,5 +1234,66 @@ mod incremental_tests {
         ] {
             assert!(!in_node_modules(loc), "{loc}");
         }
+    }
+}
+
+#[cfg(test)]
+mod fetch_tests {
+    use super::{Omit, fetch};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn project(name: &str, lock: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kite-fetch-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("package-lock.json"), lock).unwrap();
+        dir
+    }
+
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn needs_only_the_lockfile_and_writes_nothing_in_the_project() {
+        let dir = project(
+            "empty",
+            r#"{"name":"t","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"t","version":"1.0.0"}}}"#,
+        );
+        let store = std::env::temp_dir().join(format!("kite-fetch-store-{}", std::process::id()));
+        fetch(&dir, &store, &Omit::default(), true).unwrap();
+        assert_eq!(listing(&dir), ["package-lock.json"]);
+        let _ = fs::remove_dir_all(&store);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_what_kite_ci_refuses() {
+        let store = std::env::temp_dir().join(format!("kite-fetch-store-r-{}", std::process::id()));
+        let v2 = project(
+            "v2",
+            r#"{"name":"t","lockfileVersion":2,"requires":true,"packages":{"":{"name":"t"}}}"#,
+        );
+        let e = fetch(&v2, &store, &Omit::default(), true).unwrap_err();
+        assert!(e.contains("lockfileVersion 2 is not supported"), "{e}");
+        let no_integrity = project(
+            "nointegrity",
+            r#"{"name":"t","lockfileVersion":3,"requires":true,"packages":{
+                "":{"name":"t","dependencies":{"a":"1.0.0"}},
+                "node_modules/a":{"version":"1.0.0","resolved":"https://registry.npmjs.org/a/-/a-1.0.0.tgz"}}}"#,
+        );
+        let e = fetch(&no_integrity, &store, &Omit::default(), true).unwrap_err();
+        assert!(e.contains("node_modules/a: no integrity in the lockfile"), "{e}");
+        for d in [v2, no_integrity] {
+            assert_eq!(listing(&d), ["package-lock.json"]);
+            fs::remove_dir_all(&d).unwrap();
+        }
+        let _ = fs::remove_dir_all(&store);
     }
 }

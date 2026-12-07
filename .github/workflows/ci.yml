@@ -279,3 +279,14 @@ jobs:
           out=$(cd "$d" && "$BIN" install 2>&1)
           echo "$out"
           echo "$out" | grep -q ", 0 placed, 0 removed (0 downloaded)"
+      - name: kite fetch fills the store from package-lock.json alone
+        run: |
+          s=$(mktemp -d) d=$(mktemp -d) p=$(mktemp -d)
+          cp tests/fixtures/chief/package-lock.json "$d/"
+          (cd "$d" && "$BIN" --store "$s" fetch --omit=dev)
+          test "$(ls -A "$d")" = package-lock.json
+          cp -R tests/fixtures/chief/. "$p"
+          out=$(cd "$p" && "$BIN" --store "$s" ci --omit=dev 2>&1)
+          echo "$out"
+          echo "$out" | grep -q "(0 downloaded)"
+          KITE_STORE="$s" PARITY_WORK=$(mktemp -d) harness/parity.sh tests/fixtures/chief "$BIN" --omit=dev
