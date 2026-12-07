@@ -20,6 +20,16 @@ pub struct Config {
     pub ignore_scripts: bool,
     pub save_exact: bool,
     pub net: Net,
+    /// The raw settings by layer, for the environment scripts get (`npmenv`).
+    pub layers: Layers,
+}
+
+/// Raw setting values: the npmrc files merged (global, user, project) and
+/// the `npm_config_*` environment layer.
+#[derive(Clone, Debug, Default)]
+pub struct Layers {
+    pub files: BTreeMap<String, String>,
+    pub env: BTreeMap<String, String>,
 }
 
 /// Settings for registry connections; see `tls` and `proxy`.
@@ -35,6 +45,9 @@ pub struct Cli {
     pub omit: Vec<String>,
     pub include: Vec<String>,
     pub production: bool,
+    /// Only read the layers, refusing nothing: for commands such as `run`,
+    /// which judge the settings that matter to them.
+    pub read_only: bool,
 }
 
 /// Keys with no effect on what is resolved or installed.
@@ -161,7 +174,12 @@ fn parse_npmrc(text: &str, source: &str, out: &mut BTreeMap<String, (String, Str
         let value = env_replace(value.trim_matches('"'), &process_env);
         // Later sources override earlier ones, except list keys accumulate.
         match out.get_mut(&key) {
-            Some(existing) if key == "omit" || key == "include" || key == "noproxy" => {
+            // npm keeps an array, which scripts see joined by blank lines.
+            Some(existing) if key == "omit" || key == "include" => {
+                existing.0.push_str("\n\n");
+                existing.0.push_str(&value);
+            }
+            Some(existing) if key == "noproxy" => {
                 existing.0.push(',');
                 existing.0.push_str(&value);
             }
@@ -241,6 +259,7 @@ impl Config {
         settings.extend(read_layer(global, "global npmrc"));
         settings.extend(user_layer);
         settings.extend(project_layer);
+        let files = settings.iter().map(|(k, v)| (k.clone(), v.0.clone())).collect();
         let mut env_layer: BTreeMap<String, (String, String)> = BTreeMap::new();
         for (key, value) in std::env::vars() {
             let lower = key.to_ascii_lowercase();
@@ -258,7 +277,17 @@ impl Config {
                 env_layer.insert(name, (value, format!("environment variable {key}")));
             }
         }
+        let layers = Layers {
+            files,
+            env: env_layer.iter().map(|(k, v)| (k.clone(), v.0.clone())).collect(),
+        };
         settings.extend(env_layer);
+        if cli.read_only {
+            return Ok(Config {
+                layers,
+                ..Config::default()
+            });
+        }
 
         let mut refused: Vec<String> = Vec::new();
         let mut omit: Vec<String> = if std::env::var("NODE_ENV").as_deref() == Ok("production") {
@@ -272,10 +301,13 @@ impl Config {
         let mut also: Option<String> = None;
         let mut dev = false;
         let mut optional: Option<bool> = None;
-        let mut c = Config::default();
+        let mut c = Config {
+            layers,
+            ..Config::default()
+        };
         let list = |value: &str| -> Vec<String> {
             value
-                .split([',', ' '])
+                .split([',', ' ', '\n'])
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .collect()
@@ -320,7 +352,8 @@ impl Config {
                 "save-prefix" if value == "^" => {}
                 "registry" if value.trim_end_matches('/') == "https://registry.npmjs.org" => {}
                 "install-strategy" if value == "hoisted" => {}
-                "script-shell" if value == "sh" || value == "/bin/sh" => {}
+                // Scripts run in it (npmenv, run::shell).
+                "script-shell" => {}
                 // npm passes its own bundled node-gyp to scripts it runs.
                 "node-gyp" if bundled_node_gyp().is_some_and(|p| p == std::path::Path::new(value)) => {}
                 "legacy-peer-deps" | "strict-peer-deps" | "force" | "prefer-dedupe" if !parse_bool(key, value)? => {}
@@ -382,7 +415,7 @@ mod tests {
             "t",
             &mut m,
         );
-        assert_eq!(m["omit"].0, "dev,optional");
+        assert_eq!(m["omit"].0, "dev\n\noptional");
         assert_eq!(m["fund"].0, "false");
         assert!(m.contains_key("//registry.npmjs.org/:_authtoken"));
     }
@@ -397,6 +430,20 @@ mod tests {
         assert_eq!(env_replace("\\\\\\${CERTS}", &env), "\\${CERTS}");
         assert_eq!(env_replace("${}${C${CERTS}", &env), "${}${C/etc/certs");
         assert_eq!(env_replace("plain $ { }", &env), "plain $ { }");
+    }
+
+    #[test]
+    fn accepts_a_script_shell() {
+        let dir = std::env::temp_dir().join(format!("kite-config-shell-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".npmrc"), "script-shell=/bin/bash\n").unwrap();
+        let loaded = Config::load(&dir, &Cli::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let c = loaded.unwrap();
+        assert_eq!(
+            c.layers.files.get("script-shell").map(String::as_str),
+            Some("/bin/bash")
+        );
     }
 
     #[test]

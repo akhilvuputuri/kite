@@ -76,14 +76,17 @@ fn package_envs(pkg: &Map<String, Value>, env: &mut Vec<(String, String)>) {
     }
 }
 
-/// set-path.js: every ancestor's node_modules/.bin, then the old PATH
-/// with duplicates removed.
+/// set-path.js: every ancestor's node_modules/.bin, npm's node-gyp-bin,
+/// then the old PATH with duplicates removed.
 pub fn script_path(project: &Path, extra_first: &[PathBuf]) -> OsString {
     let mut parts: Vec<OsString> = extra_first.iter().map(|p| p.clone().into_os_string()).collect();
     let mut dir = Some(project);
     while let Some(d) = dir {
         parts.push(d.join("node_modules").join(".bin").into_os_string());
         dir = d.parent();
+    }
+    if let Some(gyp) = &crate::npmenv::get().node_gyp_bin {
+        parts.push(gyp.clone().into_os_string());
     }
     let old = std::env::var_os("PATH").unwrap_or_default();
     // The old PATH keeps its order with later duplicates dropped.
@@ -105,7 +108,7 @@ pub fn script_path(project: &Path, extra_first: &[PathBuf]) -> OsString {
     out
 }
 
-fn which(name: &str, path: &OsString) -> Option<PathBuf> {
+pub fn which(name: &str, path: &OsString) -> Option<PathBuf> {
     for dir in std::env::split_paths(path) {
         let candidate = dir.join(name);
         if candidate.is_file() {
@@ -120,9 +123,32 @@ pub struct ScriptEnv {
     pub path: OsString,
 }
 
+/// The shell scripts run in, from `cwd` with `path` as their PATH.
+pub fn shell(path: &OsString, cwd: &Path) -> PathBuf {
+    shell_for(crate::npmenv::get().script_shell.as_deref(), path, cwd)
+}
+
+/// The `script-shell` setting, else `sh`, found as Node's spawn finds a
+/// command (promise-spawn): on the child's PATH, or from its folder when
+/// the name holds a slash.
+fn shell_for(setting: Option<&str>, path: &OsString, cwd: &Path) -> PathBuf {
+    let name = setting.unwrap_or("sh");
+    if name.contains('/') {
+        return cwd.join(name);
+    }
+    match which(name, path) {
+        Some(found) => found,
+        None if name == "sh" => PathBuf::from("/bin/sh"),
+        // Spawning it reports that it was not found.
+        None => PathBuf::from(name),
+    }
+}
+
 pub fn script_env(project: &Path, pkg: &Map<String, Value>, event: &str, script: &str, command: &str) -> ScriptEnv {
     let path = script_path(project, &[]);
-    let mut vars: Vec<(String, String)> = Vec::new();
+    // npm's configuration and its own variables first; the package's and
+    // the lifecycle's override them, as in make-spawn-args.js.
+    let mut vars: Vec<(String, String)> = crate::npmenv::get().vars.clone();
     package_envs(pkg, &mut vars);
     vars.push((
         "npm_package_json".into(),
@@ -134,22 +160,11 @@ pub fn script_env(project: &Path, pkg: &Map<String, Value>, event: &str, script:
     if let Ok(cwd) = std::env::current_dir() {
         vars.push(("INIT_CWD".into(), cwd.display().to_string()));
     }
+    // npm names its own entry point; kite names itself, so that tools which
+    // call `$npm_execpath run ...` (npm-run-all and others) stay in kite.
     if let Ok(exe) = std::env::current_exe() {
         vars.push(("npm_execpath".into(), exe.display().to_string()));
     }
-    if let Some(node) = which("node", &path) {
-        vars.push(("NODE".into(), node.display().to_string()));
-        vars.push(("npm_node_execpath".into(), node.display().to_string()));
-    }
-    vars.push((
-        "npm_config_user_agent".into(),
-        format!(
-            "kite/{} {} {}",
-            env!("CARGO_PKG_VERSION"),
-            crate::platform::Platform::current().os,
-            crate::platform::Platform::current().cpu
-        ),
-    ));
     ScriptEnv { vars, path }
 }
 
@@ -232,12 +247,16 @@ pub fn run_script(opts: &RunOptions) -> Result<u8, String> {
         })
         .unwrap_or_default();
     let Some(event) = &opts.script else {
-        list_scripts(&pkg);
+        if !opts.silent {
+            list_scripts(&pkg);
+        }
         return Ok(0);
     };
     let main = match scripts.get(event) {
         Some(s) => s.clone(),
         None if event == "start" && opts.root.join("server.js").is_file() => "node server.js".to_string(),
+        // npm 10.9's run-script.js default.
+        None if event == "env" => "env".to_string(),
         None if opts.if_present => return Ok(0),
         None => {
             if !opts.silent {
@@ -304,8 +323,7 @@ fn run_one(
         full.push_str(&escape_sh(a));
     }
     let env = script_env(root, pkg, event, script, command);
-    let shell = which("sh", &env.path).unwrap_or_else(|| PathBuf::from("/bin/sh"));
-    let mut cmd = Command::new(shell);
+    let mut cmd = Command::new(shell(&env.path, root));
     cmd.arg("-c").arg(&full).current_dir(root).env("PATH", &env.path);
     for (k, v) in &env.vars {
         cmd.env(k, v);
@@ -368,6 +386,24 @@ pub fn exec_bin(cwd: &Path, bin: &str, args: &[String]) -> Result<u8, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_script_shell_as_node_spawns_it() {
+        let dir = std::env::temp_dir().join(format!("kite-shell-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("fish"), "").unwrap();
+        let path = std::env::join_paths([dir.join("none"), dir.clone()]).unwrap();
+        let cwd = Path::new("/work/app");
+        assert_eq!(shell_for(Some("fish"), &path, cwd), dir.join("fish"));
+        assert_eq!(shell_for(Some("/bin/bash"), &path, cwd), PathBuf::from("/bin/bash"));
+        assert_eq!(
+            shell_for(Some("tools/sh"), &path, cwd),
+            PathBuf::from("/work/app/tools/sh")
+        );
+        assert_eq!(shell_for(Some("zsh"), &path, cwd), PathBuf::from("zsh"));
+        assert_eq!(shell_for(None, &path, cwd), PathBuf::from("/bin/sh"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn escapes_like_promise_spawn() {

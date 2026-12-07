@@ -11,18 +11,7 @@ impl Platform {
     /// The platform this binary runs on, named the way Node does
     /// (`process.platform`, `process.arch`, and npm's libc family).
     pub fn current() -> Platform {
-        let os = match std::env::consts::OS {
-            "macos" => "darwin",
-            "windows" => "win32",
-            other => other,
-        };
-        let cpu = match std::env::consts::ARCH {
-            "x86_64" => "x64",
-            "aarch64" => "arm64",
-            "x86" => "ia32",
-            "arm" => "arm",
-            other => other,
-        };
+        let (os, cpu) = (node_os(), node_cpu());
         let libc = if os == "linux" { detect_libc() } else { None };
         Platform {
             os: os.to_string(),
@@ -41,6 +30,25 @@ impl Platform {
                 None => false,
             };
         os_ok && cpu_ok && libc_ok
+    }
+}
+
+/// `process.platform` for this binary's OS.
+pub fn node_os() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    }
+}
+
+/// `process.arch` for this binary's CPU.
+pub fn node_cpu() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "x86" => "ia32",
+        other => other,
     }
 }
 

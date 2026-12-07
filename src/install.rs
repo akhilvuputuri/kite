@@ -201,6 +201,22 @@ fn sort_nodes(lock: &Lockfile, indexes: &mut [usize]) {
     });
 }
 
+/// rebuild.js: what a package's build scripts learn about its node (the
+/// link target, for a link). A folder has no resolved or integrity, which
+/// Node passes on as "null".
+fn node_env(e: &Entry) -> Vec<(String, String)> {
+    let flag = |b: bool| if b { "1".to_string() } else { String::new() };
+    let or_null = |v: &Option<String>| v.clone().unwrap_or_else(|| "null".into());
+    vec![
+        ("npm_package_resolved".into(), or_null(&e.resolved)),
+        ("npm_package_integrity".into(), or_null(&e.integrity)),
+        ("npm_package_optional".into(), flag(e.optional)),
+        ("npm_package_dev".into(), flag(e.dev)),
+        ("npm_package_peer".into(), flag(e.peer)),
+        ("npm_package_dev_optional".into(), flag(e.dev_optional)),
+    ]
+}
+
 fn link_target<'a>(lock: &'a Lockfile, e: &Entry) -> Option<&'a Entry> {
     let target = e.resolved.as_deref()?;
     lock.entries.iter().find(|t| t.path == target)
@@ -386,7 +402,15 @@ fn scan_node_modules(dir: &Path, owner: &str, out: &mut HashMap<String, Actual>)
             );
             continue;
         }
-        let Ok(pkg) = read_manifest(&path) else { continue };
+        // loadActual makes a node of whatever is there, so a folder with no
+        // usable package.json, or a file, is extraneous and npm removes it.
+        let Ok(pkg) = read_manifest(&path) else {
+            out.insert(loc.clone(), Actual::default());
+            if meta.is_dir() {
+                scan_node_modules(dir, &loc, out);
+            }
+            continue;
+        };
         let pname = pkg.get("name").and_then(Value::as_str).map(str::to_string);
         out.insert(
             loc.clone(),
@@ -574,7 +598,9 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
 
     // The packages to (re)place: everything for ci, only what differs from
     // the installed tree for install.
-    let mut removed = 0usize;
+    // Packages removed from node_modules, and those of them npm's diff
+    // counts as removals (an omitted package is not).
+    let (mut removed, mut diff_removed) = (0usize, 0usize);
     // Packages to remove after every download succeeded, with their bins.
     let mut gone: Vec<(String, Vec<(String, String)>)> = Vec::new();
     // The bins each replaced package had before, removed when it is placed.
@@ -601,9 +627,9 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
                 .collect();
             unwanted.sort_by_key(|loc| depth(loc));
             for loc in unwanted {
-                // npm counts these in its diff unless they are only omitted.
+                removed += 1;
                 if !in_lockfile.contains(loc.as_str()) {
-                    removed += 1;
+                    diff_removed += 1;
                 }
                 gone.push((loc.clone(), actual[loc].bins.clone()));
             }
@@ -891,21 +917,14 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
         {
             package.insert("scripts".into(), scripts.clone());
         }
-        let flag = |b: bool| if b { "1".to_string() } else { String::new() };
         dep_nodes.push(scripts::ScriptNode {
             index: i,
             location: e.path.clone(),
             cwd,
             package,
-            extra_env: vec![
-                ("npm_package_resolved".into(), e.resolved.clone().unwrap_or_default()),
-                ("npm_package_integrity".into(), e.integrity.clone().unwrap_or_default()),
-                ("npm_package_optional".into(), flag(e.optional)),
-                ("npm_package_dev".into(), flag(e.dev)),
-                ("npm_package_peer".into(), flag(e.peer)),
-                ("npm_package_dev_optional".into(), flag(e.dev_optional)),
-            ],
+            extra_env: node_env(e),
             optional: e.optional,
+            implicit_gyp: true,
         });
     }
     let mut failed: Vec<usize> = Vec::new();
@@ -930,13 +949,22 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
         let target = link_target(&lock, e).expect("checked above");
         let cwd = dir.join(&target.path);
         let package = read_manifest(&cwd)?;
+        // npm's implicit node-gyp build reaches a link loaded from
+        // package-lock.json only through the target's own `scripts`; a link
+        // npm creates itself (no lockfile, or a new link) shares them.
+        let new_link = match mode {
+            Mode::Clean => false,
+            Mode::Incremental { .. } => previous.is_none_or(|p| p.entries.iter().all(|x| x.path != e.path)),
+        };
+        let implicit_gyp = new_link || package.contains_key("scripts");
         link_nodes.push(scripts::ScriptNode {
             index: i,
             location: e.path.clone(),
             cwd,
             package,
-            extra_env: Vec::new(),
+            extra_env: node_env(target),
             optional: e.optional,
+            implicit_gyp,
         });
     }
     if !opts.ignore_scripts {
@@ -978,7 +1006,7 @@ pub fn reify(opts: &CiOptions, mode: Mode, previous: Option<&Lockfile>) -> Resul
     write_hidden_lockfile(dir, &lock, &plan).map_err(|e| format!("writing node_modules/.package-lock.json: {e}"))?;
 
     mark("hidden-lock");
-    let any_change = !changed.is_empty() || removed > 0;
+    let any_change = !changed.is_empty() || diff_removed > 0;
     let root_lifecycle = matches!(mode, Mode::Clean | Mode::Incremental { root_scripts: true, .. });
     if !opts.ignore_scripts {
         if any_change {
@@ -1182,8 +1210,61 @@ fn normalize_bin(pkg: &mut Map<String, Value>, folder_name: &str) {
 
 #[cfg(test)]
 mod incremental_tests {
-    use super::{in_node_modules, retry_not_empty};
+    use super::{in_node_modules, load_actual, retry_not_empty};
     use std::io;
+
+    #[test]
+    fn every_entry_npm_loads_from_node_modules_is_in_the_tree() {
+        let dir = std::env::temp_dir().join(format!("kite-strays-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pkg = |path: &str, json: &str| {
+            let at = dir.join(path);
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::write(at.join("package.json"), json).unwrap();
+        };
+        let folder = |path: &str| std::fs::create_dir_all(dir.join(path)).unwrap();
+        let file = |path: &str| std::fs::write(dir.join(path), "x").unwrap();
+        pkg("node_modules/a", r#"{"name":"a","version":"1.0.0"}"#);
+        folder("node_modules/a/node_modules/empty");
+        folder("node_modules/empty");
+        folder("node_modules/no-manifest");
+        file("node_modules/no-manifest/index.js");
+        pkg("node_modules/bad", "not json");
+        pkg(
+            "node_modules/only-nested/node_modules/x",
+            r#"{"name":"x","version":"1.0.0"}"#,
+        );
+        file("node_modules/a-file");
+        folder("node_modules/@empty-scope");
+        folder("node_modules/@s/empty");
+        file("node_modules/@s/a-file");
+        folder("node_modules/.cache/x");
+        file("node_modules/.package-lock.json");
+        let actual = load_actual(&dir, &[], None);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut locs: Vec<&str> = actual.keys().map(String::as_str).collect();
+        locs.sort();
+        // arborist loadActual makes a node of every entry but dot entries
+        // and scope folders, package.json or not, so npm install removes
+        // the ones the lockfile does not have.
+        assert_eq!(
+            locs,
+            [
+                "node_modules/@s/a-file",
+                "node_modules/@s/empty",
+                "node_modules/a",
+                "node_modules/a-file",
+                "node_modules/a/node_modules/empty",
+                "node_modules/bad",
+                "node_modules/empty",
+                "node_modules/no-manifest",
+                "node_modules/only-nested",
+                "node_modules/only-nested/node_modules/x",
+            ]
+        );
+        assert_eq!(actual["node_modules/a"].version.as_deref(), Some("1.0.0"));
+        assert_eq!(actual["node_modules/empty"].version, None);
+    }
 
     #[test]
     fn a_folder_refilled_during_removal_is_removed_again() {
