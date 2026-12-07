@@ -41,24 +41,24 @@ pub fn deepest_nesting_target(t: &Tree, start: Id, name: Option<&str>) -> Id {
 /// peer-entry-sets.js: the entry edges into the peer groups `node` is in,
 /// each with the set of peers that edge brings in.
 pub fn peer_entry_sets(t: &mut Tree, node: Id) -> Vec<(EdgeId, Vec<Id>)> {
-    t.refresh();
+    // Through the lazy accessors: a full refresh here dominated placement.
     let mut union: Vec<Id> = vec![node];
     let mut in_union: HashSet<Id> = HashSet::from([node]);
     let mut i = 0;
     while i < union.len() {
         let n = union[i];
-        for e in t.nodes[n].edges_out.clone() {
-            if let Some(to) = t.edges[e].to
+        for e in t.edges_out(n) {
+            if let Some(to) = t.edge_to(e)
                 && t.edges[e].ty.peer()
-                && t.edge_valid_ro(e)
+                && t.edge_valid(e)
                 && in_union.insert(to)
             {
                 union.push(to);
             }
         }
-        for e in t.nodes[n].edges_in.clone() {
+        for e in t.edges_in(n) {
             let from = t.edges[e].from;
-            if t.edges[e].ty.peer() && t.edge_valid_ro(e) && in_union.insert(from) {
+            if t.edges[e].ty.peer() && t.edge_valid(e) && in_union.insert(from) {
                 union.push(from);
             }
         }
@@ -66,8 +66,8 @@ pub fn peer_entry_sets(t: &mut Tree, node: Id) -> Vec<(EdgeId, Vec<Id>)> {
     }
     let mut out: Vec<(EdgeId, Vec<Id>)> = Vec::new();
     for &peer in &union {
-        for e in t.nodes[peer].edges_in.clone() {
-            if !t.edge_valid_ro(e) {
+        for e in t.edges_in(peer) {
+            if !t.edge_valid(e) {
                 continue;
             }
             let from = t.edges[e].from;
@@ -77,10 +77,10 @@ pub fn peer_entry_sets(t: &mut Tree, node: Id) -> Vec<(EdgeId, Vec<Id>)> {
                 let mut j = 0;
                 while j < sub.len() {
                     let s = sub[j];
-                    for pe in t.nodes[s].edges_out.clone() {
-                        if let Some(to) = t.edges[pe].to
+                    for pe in t.edges_out(s) {
+                        if let Some(to) = t.edge_to(pe)
                             && t.edges[pe].ty.peer()
-                            && t.edge_valid_ro(pe)
+                            && t.edge_valid(pe)
                             && in_sub.insert(to)
                         {
                             sub.push(to);
@@ -172,7 +172,7 @@ pub fn can_place_dep(
 }
 
 fn check_can_place(t: &mut Tree, s: &mut CpdState) -> Placement {
-    t.refresh();
+    // No refresh: everything below reads edges through the lazy accessors.
     let current = t.child(s.target, &s.name);
     let target_edge = t.edge_out(s.target, &s.name);
     if !t.nodes[s.dep].errors.is_empty() {

@@ -84,12 +84,16 @@ pub struct Node {
     pub errors: Vec<String>,
     pub in_bundle: bool,
     pub has_shrinkwrap: bool,
+    /// The key of this node's entry in its parent's `children`.
+    key_in_parent: Option<String>,
 }
 
 pub struct Tree {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     pub root: Id,
+    /// Every edge (detached ones too) by lowercased name, in creation order.
+    edges_by_key: HashMap<String, Vec<EdgeId>>,
     /// Edge targets or `edgesIn` may be out of date.
     all_dirty: bool,
     /// Bumped by every structural change.
@@ -148,6 +152,7 @@ impl Tree {
             nodes: Vec::new(),
             edges: Vec::new(),
             root: 0,
+            edges_by_key: HashMap::new(),
             all_dirty: true,
             generation: 1,
         };
@@ -285,6 +290,7 @@ impl Tree {
             self.nodes[from].edges_out.retain(|&x| x != e);
         }
         let id = self.edges.len();
+        self.edges_by_key.entry(k.into_owned()).or_default().push(id);
         self.edges.push(Edge {
             from,
             ty,
@@ -429,8 +435,9 @@ impl Tree {
         }
         let k = key(&name);
         self.nodes[parent].child_index.entry(k.clone()).or_insert(id);
-        self.nodes[parent].children.push((k, id));
+        self.nodes[parent].children.push((k.clone(), id));
         self.nodes[id].parent = Some(parent);
+        self.nodes[id].key_in_parent = Some(k);
         let new_path = join(&join(&self.nodes[parent].path.clone(), "node_modules"), &name);
         self.change_path(id, &new_path);
         self.changed();
@@ -445,6 +452,7 @@ impl Tree {
 
     fn unlink_from_parents(&mut self, id: Id) {
         if let Some(p) = self.nodes[id].parent.take() {
+            self.nodes[id].key_in_parent = None;
             let node = &mut self.nodes[p];
             let mut removed: Vec<String> = Vec::new();
             node.children.retain(|(k, c)| {
@@ -595,9 +603,24 @@ impl Tree {
             .find(|&e| key_cow(&self.edges[e].name) == k)
     }
 
+    /// The live edges whose target is `id`, in creation order: what
+    /// `refresh` collects into `nodes[id].edges_in`, computed from the few
+    /// edges that can reach it instead of re-resolving the whole tree.
+    /// Resolution returns only children found by key, so those are the live
+    /// edges whose name has the key of `id`'s entry in its parent (none when
+    /// it has no parent).
     pub fn edges_in(&mut self, id: Id) -> Vec<EdgeId> {
-        self.refresh();
-        self.nodes[id].edges_in.clone()
+        if !self.all_dirty {
+            return self.nodes[id].edges_in.clone();
+        }
+        let Some(k) = &self.nodes[id].key_in_parent else {
+            return Vec::new();
+        };
+        let candidates = self.edges_by_key.get(k).cloned().unwrap_or_default();
+        candidates
+            .into_iter()
+            .filter(|&e| !self.edges[e].detached && self.lazy_to(e) == Some(id))
+            .collect()
     }
 
     /// Edge.error === null
@@ -709,8 +732,10 @@ impl Tree {
     }
 
     /// gatherDepSet(set, filter)
+    ///
+    /// `filter(tree, e)` may read only edge `e`'s own fields (its target is
+    /// current when it is called) and the nodes, not other edges' targets.
     pub fn gather_dep_set(&mut self, start: &[Id], filter: &dyn Fn(&Tree, EdgeId) -> bool) -> Vec<Id> {
-        self.refresh();
         let mut deps: Vec<Id> = Vec::new();
         let mut seen: HashSet<Id> = HashSet::new();
         for &s in start {
@@ -722,7 +747,7 @@ impl Tree {
         while i < deps.len() {
             let n = deps[i];
             for e in self.nodes[n].edges_out.clone() {
-                if let Some(to) = self.edges[e].to
+                if let Some(to) = self.lazy_to(e)
                     && filter(self, e)
                     && seen.insert(to)
                 {
@@ -738,7 +763,7 @@ impl Tree {
                 if !seen.contains(&dep) {
                     continue;
                 }
-                for e in self.nodes[dep].edges_in.clone() {
+                for e in self.edges_in(dep) {
                     let from = self.edges[e].from;
                     if !seen.contains(&from) && filter(self, e) {
                         changed = true;
@@ -953,6 +978,14 @@ mod tests {
                         seen.push((e, t.edge_to(e), valid));
                     }
                 }
+                let mut ins = Vec::new();
+                for _ in 0..rng.below(4) {
+                    let n = rng.below(t.nodes.len());
+                    ins.push((n, t.edges_in(n)));
+                }
+                let start = rng.below(t.nodes.len());
+                let filter = |tr: &Tree, x: EdgeId| tr.edges[x].to != Some(start) && tr.edge_valid_ro(x);
+                let set = t.gather_dep_set(&[start], &filter);
                 for p in 0..t.nodes.len() {
                     for name in NAMES {
                         assert_eq!(t.child(p, name), child_by_scan(&t, p, name), "seed {seed} step {step}");
@@ -964,6 +997,10 @@ mod tests {
                         assert_eq!(t.edges[e].to, to, "seed {seed} step {step} edge {e}");
                         assert_eq!(t.edge_valid_ro(e), valid, "seed {seed} step {step} edge {e}");
                     }
+                    for (n, edges) in ins {
+                        assert_eq!(t.nodes[n].edges_in, edges, "seed {seed} step {step} node {n}");
+                    }
+                    assert_eq!(t.gather_dep_set(&[start], &filter), set, "seed {seed} step {step}");
                 }
             }
         }
